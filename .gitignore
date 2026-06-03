@@ -1,0 +1,21 @@
+# Virtual Environment
+venv/
+env/
+
+# Python Cache
+__pycache__/
+*.pyc
+
+# Temporary & Output Folders
+temp_yt/
+outputs/
+Video/
+
+# Logs and system files
+debug.log
+desktop.ini
+
+# Generated Text Files
+all_png_lines.txt
+found_barcode.txt
+found_stacked*.txt
