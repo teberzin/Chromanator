@@ -1,3 +1,8 @@
+# Must precede any OpenCV import: FFmpeg reads its log level once, at load.
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))) if _os.path.basename(_os.path.dirname(_os.path.abspath(__file__))) == 'tools' else _os.path.dirname(_os.path.abspath(__file__)))
+import core._bootstrap  # noqa: F401  (sets OPENCV_FFMPEG_LOGLEVEL)
+
 import streamlit as st
 import os
 import time
@@ -134,17 +139,18 @@ if start_btn:
     engine = AnalysisEngine(profile_name, st.session_state.output_dir)
     
     start_time = time.time()
-    last_update = time.time()
-    
+    # Mutable holder: this code runs at module level (Streamlit), where
+    # `nonlocal` is a SyntaxError — the previous version crashed on import.
+    last_update = [time.time()]
+
     def update_ui_callback(pct, msg):
         # Update Progress
         main_bar.progress(pct)
         status_header.markdown(f"### {msg}")
-        
+
         # Update Metrics (every 0.5s to save UI redraws)
-        nonlocal last_update
         now = time.time()
-        if now - last_update > 0.5:
+        if now - last_update[0] > 0.5:
             # System Stats
             cpu, mem = get_system_stats()
             monitor_cpu.progress(cpu/100.0, text=f"CPU: {cpu}%")
@@ -157,7 +163,7 @@ if start_btn:
                 rem = total_est - elapsed
                 metric_eta.metric("ETA", f"{int(rem//60)}m {int(rem%60)}s")
             
-            last_update = now
+            last_update[0] = now
 
     try:
         res = engine.process_video(st.session_state.selected_video, progress_callback=update_ui_callback)

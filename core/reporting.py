@@ -1,13 +1,93 @@
 import os
+import json
 import numpy as np
 import cv2
 import pandas as pd
 from typing import Dict, Any, List, Optional
 from .utils import ensure_dir
 
+# ==============================================================================
+# Descriptive thresholds
+#
+# These convert numbers into words ("muted", "high-key") for the human-readable
+# report. They are HEURISTIC LABELS, not measurements, and carry no empirical
+# authority — every generated report says so explicitly.
+#
+# Provenance of the defaults:
+#   L*  bands follow the conventional CIE lightness reading (0 = black,
+#       50 = mid, 100 = white), split into fifths.
+#   C*  bands are pragmatic: sRGB surface colours in normal footage rarely
+#       exceed C* ~ 60; the fully saturated primaries sit near 100-135.
+#   Diversity/guidance bands are arbitrary and should not be cited.
+#
+# For anything quantitative, prefer CORPUS-CALIBRATED mode: run
+#   python tools/calibrate_reporting.py -i outputs/master_thesis_data.csv
+# which writes reporting_calibration.json with the quartiles of YOUR corpus, so
+# a scene is described relative to the distribution it actually belongs to.
+# ==============================================================================
+DEFAULT_THRESHOLDS = {
+    "luma": [(20, "very dark (low-key)"), (40, "shadow-dominated"),
+             (60, "balanced exposure"), (80, "bright (high-key)"),
+             (float("inf"), "near-white/overexposed")],
+    "chroma": [(10, "monochromatic/desaturated"), (30, "muted colors"),
+               (50, "moderate saturation"), (float("inf"), "vivid, highly saturated")],
+    "diversity": [(4, "simple, unified palette"), (8, "moderately varied palette"),
+                  (float("inf"), "complex, chaotic color scheme")],
+}
+
+CALIBRATION_FILENAME = "reporting_calibration.json"
+
+_HEURISTIC_NOTE = (
+    "NOTE: Descriptive labels below (e.g. 'muted', 'high-key') are heuristic "
+    "conventions for readability, not validated categories. Cite the numeric "
+    "values, not the adjectives."
+)
+
+
+def load_calibration(path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Load corpus-derived quartiles if a calibration file is available."""
+    if path is None:
+        path = os.path.join(os.getcwd(), CALIBRATION_FILENAME)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _describe(value: float, bands) -> str:
+    if value is None or not np.isfinite(value):
+        return "undetermined"
+    for edge, label in bands:
+        if value < edge:
+            return label
+    return bands[-1][1]
+
+
+def _describe_calibrated(value: float, quartiles) -> str:
+    """
+    Corpus-relative position: where this value sits in YOUR dataset.
+    Returns a short phrase intended to follow a noun, e.g. "chroma <phrase>".
+    """
+    if value is None or not np.isfinite(value) or not quartiles:
+        return "undetermined"
+    q1, q2, q3 = quartiles
+    if value < q1:
+        return "in the lowest quartile for this corpus"
+    if value < q2:
+        return "below the corpus median"
+    if value < q3:
+        return "above the corpus median"
+    return "in the highest quartile for this corpus"
+
+
 class AcademicReporter:
-    def __init__(self):
-        pass
+    def __init__(self, calibration: Optional[Dict[str, Any]] = None):
+        # If a corpus calibration exists, descriptions become distribution-
+        # relative instead of relying on hard-coded cutoffs.
+        self.calibration = calibration if calibration is not None else load_calibration()
 
     def generate_narrative(self, scene_idx: int, timestamp: str, metrics: Dict[str, Any]) -> str:
         """
@@ -20,35 +100,38 @@ class AcademicReporter:
         entropy = metrics.get('chroma_entropy', 0)
         roi_pct = metrics.get('roi_effective_percent', 0)
         
-        # 1. Luminance Description
-        if luma < 20: l_desc = "very dark (low-key)"
-        elif luma < 40: l_desc = "shadow-dominated"
-        elif luma < 60: l_desc = "balanced exposure"
-        elif luma < 80: l_desc = "bright (high-key)"
-        else: l_desc = "near-white/overexposed"
-        
-        # 2. Chroma Description
-        if chroma < 10: c_desc = "monochromatic/desaturated"
-        elif chroma < 30: c_desc = "muted colors"
-        elif chroma < 50: c_desc = "moderate saturation"
-        else: c_desc = "vivid, highly saturated"
-        
-        # 3. Complexity/Diversity
-        if diversity < 4: d_desc = "simple, unified palette"
-        elif diversity < 8: d_desc = "moderately varied palette"
-        else: d_desc = "complex, chaotic color scheme"
-        
+        cal = self.calibration or {}
+        calibrated = bool(cal.get("avg_L") and cal.get("avg_C"))
+
         # 4. Saliency/Attention
         if roi_pct < 10: s_desc = "highly focused (small ROI)"
         elif roi_pct < 30: s_desc = "subject-oriented"
         else: s_desc = "broad/environmental focus"
 
-        text = (
-            f"Scene {scene_idx} ({timestamp}): "
-            f"Visually {l_desc} with {c_desc}. "
-            f"The composition exhibits a {d_desc} (Diversity Index: {diversity}, Entropy: {entropy:.2f}). "
-            f"The attention model indicates a {s_desc}, covering {roi_pct:.1f}% of the frame."
-        )
+        if calibrated:
+            # Distribution-relative wording (needs a different sentence shape
+            # than the adjective form, or it reads as broken English).
+            l_desc = _describe_calibrated(luma, cal["avg_L"])
+            c_desc = _describe_calibrated(chroma, cal["avg_C"])
+            d_desc = _describe_calibrated(diversity, cal.get("chromatic_diversity"))
+            text = (
+                f"Scene {scene_idx} ({timestamp}): "
+                f"Lightness {l_desc} (L*={luma:.1f}); chroma {c_desc} (C*={chroma:.1f}). "
+                f"Palette complexity {d_desc} "
+                f"(Diversity Index: {diversity}, Entropy: {entropy:.2f}). "
+                f"The attention model indicates a {s_desc}, covering {roi_pct:.1f}% of the frame."
+            )
+        else:
+            l_desc = _describe(luma, DEFAULT_THRESHOLDS["luma"])
+            c_desc = _describe(chroma, DEFAULT_THRESHOLDS["chroma"])
+            d_desc = _describe(diversity, DEFAULT_THRESHOLDS["diversity"])
+            text = (
+                f"Scene {scene_idx} ({timestamp}): "
+                f"Visually {l_desc} with {c_desc}. "
+                f"The composition exhibits a {d_desc} "
+                f"(Diversity Index: {diversity}, Entropy: {entropy:.2f}). "
+                f"The attention model indicates a {s_desc}, covering {roi_pct:.1f}% of the frame."
+            )
         return text
 
     def generate_global_narrative(self, df_results) -> str:
@@ -76,20 +159,44 @@ class AcademicReporter:
             # We'll skip specific Hue analysis for text unless we re-parse.
             pass
 
+        # Temporal / pacing summary (constant per work when present)
+        pacing = ""
+        if 'mean_delta_e' in df_results.columns and df_results['mean_delta_e'].notna().any():
+            spm = df_results.get('scenes_per_minute', pd.Series([np.nan])).iloc[0]
+            mde = df_results['mean_delta_e'].iloc[0]
+            vel = df_results.get('mean_color_velocity', pd.Series([np.nan])).iloc[0]
+            acl = df_results.get('luminance_autocorr', pd.Series([np.nan])).iloc[0]
+            cvd = df_results.get('cv_scene_duration', pd.Series([np.nan])).iloc[0]
+            continuity = ("continuous (successive scenes resemble one another)"
+                          if np.isfinite(acl) and acl > 0.3 else
+                          "discontinuous (successive scenes differ sharply)"
+                          if np.isfinite(acl) and acl < -0.1 else
+                          "largely independent between scenes")
+            pacing = (
+                "\nTemporal Dynamics:\n"
+                f"- Cut Rate:           {spm:.2f} scenes/minute\n"
+                f"- Shot-Length CV:     {cvd:.2f} (0 = metronomic, higher = varied)\n"
+                f"- Transition Size:    {mde:.2f} mean CIEDE2000 between scenes\n"
+                f"- Colour Velocity:    {vel:.2f} ΔE per second\n"
+                f"- Luminance Continuity (lag-1): {acl:+.2f} — {continuity}\n"
+            )
+
         report = (
             "GLOBAL AESTHETIC ANALYSIS\n"
             "=========================\n"
+            f"{_HEURISTIC_NOTE}\n\n"
             f"Overview: The content presents a {l_desc} visual style ({mean_l:.1f} avg L*) "
             f"with {c_desc} color saturation ({mean_c:.1f} avg C*).\n\n"
             "Metrics Summary:\n"
             f"- Average Luminance: {mean_l:.2f} (SD: {df_results['avg_L'].std():.2f})\n"
             f"- Average Chroma:    {mean_c:.2f} (SD: {df_results['avg_C'].std():.2f})\n"
             f"- Color Complexity:  {mean_div:.1f} average distinct clusters\n"
-            f"- Visual Guidance:   {mean_guidance:.2f} (Strength of focal color contrast)\n\n"
+            f"- Visual Guidance:   {mean_guidance:.2f} (Strength of focal color contrast)\n"
+            f"{pacing}\n"
             "Interpretation:\n"
             f"The visual identity is characterized by {l_desc.lower()} lighting and {c_desc.lower()} tones. "
-            f"The visual guidance score of {mean_guidance:.2f} suggests "
-            f"{'strong' if mean_guidance > 15 else 'subtle'} direction of viewer attention through color."
+            f"The visual guidance score of {mean_guidance:.2f} indicates the perceptual "
+            f"distance between the attended subject and the frame average."
         )
         return report
 

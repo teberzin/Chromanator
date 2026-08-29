@@ -11,6 +11,14 @@ temp_yt/
 outputs/
 Video/
 
+# Model weights (large binaries — fetch via tools/get_u2net.py)
+models/*.pth
+models/*.onnx
+
+# Benchmark datasets (fetch via tools/validate_saliency.py --download)
+data/mit1003/
+data/
+
 # Logs and system files
 debug.log
 desktop.ini
@@ -19,3 +27,6 @@ desktop.ini
 all_png_lines.txt
 found_barcode.txt
 found_stacked*.txt
+
+# GUI session state
+.chromanator_session.json

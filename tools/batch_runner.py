@@ -1,3 +1,8 @@
+# Must precede any OpenCV import: FFmpeg reads its log level once, at load.
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))) if _os.path.basename(_os.path.dirname(_os.path.abspath(__file__))) == 'tools' else _os.path.dirname(_os.path.abspath(__file__)))
+import core._bootstrap  # noqa: F401  (sets OPENCV_FFMPEG_LOGLEVEL)
+
 import os
 import sys
 import glob
@@ -10,6 +15,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from core.engine import AnalysisEngine
 from core.config import PROFILES
+from core.utils import enable_utf8_console
 
 def get_video_files(root_dir):
     """Recursively find video files."""
@@ -24,28 +30,40 @@ def main():
     parser = argparse.ArgumentParser(description="Batch process videos for Chromanator Thesis.")
     parser.add_argument("--input", "-i", required=True, help="Input folder containing videos (recursive)")
     parser.add_argument("--output", "-o", required=True, help="Output root folder")
-    parser.add_argument("--profile", "-p", default="Academic", choices=PROFILES.keys(), help="Profile to use")
-    parser.add_argument("--resume", action="store_true", help="Skip videos that already have a complete output folder")
-    
+    parser.add_argument("--profile", "-p", default="Cinematic", choices=PROFILES.keys(), help="Profile to use")
+    parser.add_argument("--resume", action="store_true", help="Skip videos that already have a manifest.json (completed run)")
+
     args = parser.parse_args()
-    
+
     video_files = get_video_files(args.input)
     print(f"Found {len(video_files)} videos in {args.input}")
-    
+
     if not video_files:
         print("No videos found. Exiting.")
         return
 
+    if args.resume:
+        def _is_done(vp):
+            from core.utils import safe_name
+            return os.path.exists(os.path.join(args.output, safe_name(os.path.basename(vp)), "Data", "manifest.json"))
+        skipped = [v for v in video_files if _is_done(v)]
+        video_files = [v for v in video_files if not _is_done(v)]
+        if skipped:
+            print(f"Resume: skipping {len(skipped)} already-completed videos.")
+
     # Initialize Engine
     print(f"Initializing Engine with Profile: {args.profile}")
-    
+
     # We create one engine instance (reusing heavy models like U2Net)
     engine = AnalysisEngine(args.profile, args.output)
-    
+
     # Trackers
     success_list = []
     fail_list = []
-    
+    success_count = 0
+    fail_count = 0
+    saliency_note = None
+
     start_time_global = time.time()
     
     for idx, vid_path in enumerate(video_files):
@@ -64,7 +82,13 @@ def main():
                 sys.stdout.flush()
 
             result = engine.process_video(vid_path, progress_callback=progress_cb)
-            
+
+            if saliency_note is None:
+                saliency_note = f"{result.get('active')} ({result.get('message', '')})"
+                if result.get('active') != result.get('requested'):
+                    print(f"\n  !! SALIENCY FALLBACK: requested {result.get('requested')}, "
+                          f"using {result.get('active')} — {result.get('message')}")
+
             dur = time.time() - start_t
             print(f"\n  ✅ Completed in {dur:.1f}s. Scenes: {result.get('scenes', 0)}")
             success_count += 1
@@ -90,6 +114,7 @@ def main():
         f.write(f"========================\n")
         f.write(f"Date: {time.ctime()}\n")
         f.write(f"Profile: {args.profile}\n")
+        f.write(f"Saliency backend: {saliency_note or 'n/a'}\n")
         f.write(f"Total Duration: {total_duration/60:.1f} minutes\n")
         f.write(f"Total Videos: {len(video_files)}\n")
         f.write(f"Success: {success_count}\n")
@@ -112,4 +137,5 @@ def main():
     print(f"📝 Report saved to: {report_path}")
 
 if __name__ == "__main__":
+    enable_utf8_console()
     main()

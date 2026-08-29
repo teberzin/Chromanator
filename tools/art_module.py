@@ -1,3 +1,8 @@
+# Must precede any OpenCV import: FFmpeg reads its log level once, at load.
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))) if _os.path.basename(_os.path.dirname(_os.path.abspath(__file__))) == 'tools' else _os.path.dirname(_os.path.abspath(__file__)))
+import core._bootstrap  # noqa: F401  (sets OPENCV_FFMPEG_LOGLEVEL)
+
 import os
 import sys
 import json
@@ -14,7 +19,7 @@ import pandas as pd
 # Add project root to path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from core.utils import ensure_dir, safe_name
-from core.color_metrics import roi_palette_kmeans
+from core.color_metrics import roi_palette_kmeans, rgb_to_lab
 
 
 DARK_BG = np.array([14, 14, 16], dtype=np.uint8)
@@ -97,7 +102,11 @@ def _extract_palette_from_strip(strip_rgb: np.ndarray) -> Tuple[np.ndarray, np.n
     colors_rgb = np.asarray([g[0] for g in groups], dtype=np.uint8)
     weights = np.asarray([g[1] for g in groups], dtype=np.float32)
     weights = weights / max(float(weights.sum()), 1e-6)
-    colors_lab = cv2.cvtColor(colors_rgb.reshape(-1, 1, 3), cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float32)
+    # Use the project's canonical converter: uint8 cv2.cvtColor would return the
+    # uint8 Lab convention (L*255/100, a*/b* +128), while the rest of the
+    # pipeline (and the other branch of _backfill_dominant_palettes) writes true
+    # CIE Lab. Mixing both in one CSV column silently corrupts the data.
+    colors_lab = rgb_to_lab(colors_rgb).astype(np.float32)
     return colors_rgb, colors_lab, weights
 
 

@@ -1,3 +1,8 @@
+# Must precede any OpenCV import: FFmpeg reads its log level once, at load.
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))) if _os.path.basename(_os.path.dirname(_os.path.abspath(__file__))) == 'tools' else _os.path.dirname(_os.path.abspath(__file__)))
+import core._bootstrap  # noqa: F401  (sets OPENCV_FFMPEG_LOGLEVEL)
+
 import sys
 import os
 import time
@@ -6,7 +11,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
     QPushButton, QLabel, QFileDialog, QComboBox, QProgressBar, 
     QTabWidget, QCheckBox, QSpinBox, QGroupBox, 
-    QTextEdit, QSplitter, QFrame, QStatusBar
+    QTextEdit, QSplitter, QFrame, QStatusBar, QScrollArea
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt6.QtGui import QFont, QColor, QPalette
@@ -25,7 +30,10 @@ import glob
 # Import Core Logic
 from core.config import PROFILES, Profile
 from core.engine import AnalysisEngine
-from tools.youtube_runner import process_youtube_video
+from core.saliency import (
+    u2net_weights_available, download_u2net_weights, U2NET_WEIGHTS_PATH
+)
+from tools.youtube_runner import process_youtube_video, process_youtube_queue
 from tools.visualize_thesis import visualize_thesis_data, generate_thesis_visualizations
 from tools.art_module import create_art_gallery
 from tools.compare_visuals import generate_comparison
@@ -271,24 +279,151 @@ class ArtWorker(QThread):
             import traceback
             self.finished_signal.emit(f"Error: {e}\n{traceback.format_exc()}")
 
-class YouTubeWorker(QThread):
+class CommandWorker(QThread):
+    """
+    Runs one of the research CLI tools as a subprocess and streams its output
+    into the GUI log, so every command-line capability is reachable from the
+    app. Isolating them in a subprocess also means a tool crash cannot take
+    the GUI down with it.
+    """
+    line_signal = pyqtSignal(str)
+    finished_signal = pyqtSignal(int, str)
+
+    def __init__(self, args, label):
+        super().__init__()
+        self.args = args
+        self.label = label
+        self.proc = None
+        self.stop_requested = False
+
+    def run(self):
+        import subprocess
+        try:
+            env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+            self.proc = subprocess.Popen(
+                [sys.executable] + self.args,
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                bufsize=1, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            for line in self.proc.stdout:
+                if self.stop_requested:
+                    self.proc.terminate()
+                    break
+                line = line.rstrip()
+                if line:
+                    self.line_signal.emit(line)
+            code = self.proc.wait()
+            self.finished_signal.emit(code, self.label)
+        except Exception as e:
+            self.line_signal.emit(f"ERROR: {e}")
+            self.finished_signal.emit(-1, self.label)
+
+    def stop(self):
+        self.stop_requested = True
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+
+
+class WatchWorker(QThread):
+    """Runs the watch-folder loop until stopped."""
     progress_signal = pyqtSignal(int, str)
     finished_signal = pyqtSignal(dict)
     error_signal = pyqtSignal(str)
 
-    def __init__(self, url, profile_name, output_dir):
+    def __init__(self, watch_dir, output_dir, profile_name):
         super().__init__()
-        self.url = url
-        self.profile_name = profile_name
+        self.watch_dir = watch_dir
         self.output_dir = output_dir
+        self.profile_name = profile_name
+        self.stop_requested = False
 
     def run(self):
         try:
+            from tools.watch_folder import watch
+
             def cb(pct, msg):
                 self.progress_signal.emit(int(pct * 100), msg)
-            
-            process_youtube_video(self.url, self.output_dir, self.profile_name, progress_callback=cb)
-            self.finished_signal.emit({"status": "completed"})
+
+            summary = watch(self.watch_dir, self.output_dir, self.profile_name,
+                            progress_callback=cb,
+                            stop_flag=lambda: self.stop_requested,
+                            status_callback=lambda m: self.progress_signal.emit(0, m))
+            self.finished_signal.emit(summary)
+        except Exception as e:
+            import traceback
+            self.error_signal.emit(f"{str(e)}\n{traceback.format_exc()}")
+
+
+class SocialWorker(QThread):
+    """Generates a social media card (was referenced but undefined — NameError)."""
+    finished_signal = pyqtSignal(str)
+
+    def __init__(self, output_dir, video_name, scene_index, mode):
+        super().__init__()
+        self.output_dir = output_dir
+        self.video_name = video_name
+        self.scene_index = scene_index
+        self.mode = mode
+
+    def run(self):
+        try:
+            from tools.social_card import create_social_card
+            path = create_social_card(self.output_dir, self.video_name,
+                                      scene_index=self.scene_index, mode=self.mode)
+            self.finished_signal.emit(f"Social card saved: {path}")
+        except Exception as e:
+            import traceback
+            self.finished_signal.emit(f"Error: {e}\n{traceback.format_exc()}")
+
+
+class WeightsDownloadWorker(QThread):
+    """Downloads the U2Net weights (~176 MB) with live progress."""
+    progress_signal = pyqtSignal(int, str)
+    finished_signal = pyqtSignal(bool, str)
+
+    def run(self):
+        try:
+            def cb(frac, msg):
+                self.progress_signal.emit(int(frac * 100), msg)
+            path = download_u2net_weights(progress_cb=cb)
+            self.finished_signal.emit(True, f"U2Net weights installed: {path}")
+        except Exception as e:
+            self.finished_signal.emit(False, f"Download failed: {e}")
+
+
+class YouTubeWorker(QThread):
+    """Processes a whole queue of URLs (with optional clip ranges/playlists)."""
+    progress_signal = pyqtSignal(int, str)
+    finished_signal = pyqtSignal(dict)
+    error_signal = pyqtSignal(str)
+
+    def __init__(self, queue_lines, profile_name, output_dir,
+                 cookies_from_browser=None):
+        super().__init__()
+        self.queue_lines = queue_lines
+        self.profile_name = profile_name
+        self.output_dir = output_dir
+        self.cookies_from_browser = cookies_from_browser
+        self.stop_requested = False
+
+    def run(self):
+        try:
+            from tools.youtube_runner import process_youtube_queue
+
+            def cb(pct, msg):
+                self.progress_signal.emit(int(pct * 100), msg)
+
+            summary = process_youtube_queue(
+                self.queue_lines, self.output_dir, self.profile_name,
+                progress_callback=cb, stop_flag=lambda: self.stop_requested,
+                cookies_from_browser=self.cookies_from_browser)
+            self.finished_signal.emit(summary)
         except Exception as e:
             import traceback
             self.error_signal.emit(f"{str(e)}\n{traceback.format_exc()}")
@@ -298,11 +433,12 @@ class BatchWorker(QThread):
     finished_signal = pyqtSignal(dict)
     error_signal = pyqtSignal(str)
 
-    def __init__(self, input_dir, output_dir, profile_name):
+    def __init__(self, input_dir, output_dir, profile_name, resume=True):
         super().__init__()
         self.input_dir = input_dir
         self.output_dir = output_dir
         self.profile_name = profile_name
+        self.resume = resume
         self.stop_requested = False
 
     def run(self):
@@ -314,9 +450,22 @@ class BatchWorker(QThread):
                 files.extend(glob.glob(os.path.join(self.input_dir, "**", ext), recursive=True))
             files = sorted(list(set(files)))
             
+            if self.resume:
+                from core.utils import safe_name
+                def _done(vp):
+                    return os.path.exists(os.path.join(
+                        self.output_dir, safe_name(os.path.basename(vp)),
+                        "Data", "manifest.json"))
+                skipped = [f for f in files if _done(f)]
+                files = [f for f in files if not _done(f)]
+                if skipped:
+                    self.progress_signal.emit(
+                        0, f"Resume: skipping {len(skipped)} already-completed video(s)")
+
             total_files = len(files)
             if total_files == 0:
-                self.error_signal.emit("No videos found in input directory.")
+                self.error_signal.emit(
+                    "No videos left to process (all complete, or none found).")
                 return
 
             engine = AnalysisEngine(self.profile_name, self.output_dir)
@@ -330,17 +479,22 @@ class BatchWorker(QThread):
                 self.progress_signal.emit(0, f"Processing [{idx+1}/{total_files}]: {vid_name}")
                 
                 try:
-                    def cb(pct, msg):
-                        # Show file progress, but main bar updates per file in loop
-                        # Ideally we show sub-progress. For now just emit message.
-                        pass
-                        
-                    engine.process_video(vid_path, progress_callback=cb)
+                    def cb(pct, msg, _idx=idx, _name=vid_name):
+                        # Blend per-file progress into the overall bar
+                        overall = ((_idx + pct) / total_files) * 100
+                        self.progress_signal.emit(int(overall),
+                                                  f"[{_idx+1}/{total_files}] {_name}: {msg}")
+
+                    result = engine.process_video(vid_path, progress_callback=cb)
+                    if result.get("active") != result.get("requested"):
+                        self.progress_signal.emit(
+                            int(((idx + 1) / total_files) * 100),
+                            f"WARNING: saliency fallback active — {result.get('message', '')}")
                     success += 1
                 except Exception as e:
                     failed += 1
                     print(f"Failed {vid_name}: {e}")
-                
+
                 # Update overall progress
                 overall_pct = int(((idx + 1) / total_files) * 100)
                 self.progress_signal.emit(overall_pct, f"Completed {idx+1}/{total_files} videos")
@@ -443,7 +597,15 @@ class MainWindow(QMainWindow):
         self.output_dir = os.path.join(os.getcwd(), "outputs")
         self.worker = None
 
+        # Session memory: folders and profile persist between launches, so a
+        # multi-week corpus build doesn't mean re-picking paths every time.
+        self.settings_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), ".chromanator_session.json")
+        self.session = self._load_session()
+        self.output_dir = self.session.get("output_dir", self.output_dir)
+
         self.setup_ui()
+        self._apply_session()
         
         # Monitor Timer
         self.sys_timer = QTimer()
@@ -512,6 +674,19 @@ class MainWindow(QMainWindow):
         h_pal.addWidget(self.spin_pal_k)
         f_core.addLayout(h_pal)
 
+        h_fps_scene = QHBoxLayout()
+        h_fps_scene.addWidget(QLabel("Frames per Scene:"))
+        self.spin_frames_scene = QSpinBox()
+        self.spin_frames_scene.setRange(1, 15)
+        self.spin_frames_scene.setValue(3)
+        self.spin_frames_scene.setToolTip(
+            "How many frames represent each scene's colour.\n"
+            "1 = single midpoint keyframe (fastest, legacy behaviour).\n"
+            "3+ = sample across the scene and average — more robust to\n"
+            "lighting changes within a shot, and easier to defend.")
+        h_fps_scene.addWidget(self.spin_frames_scene)
+        f_core.addLayout(h_fps_scene)
+
         self.chk_hud = QCheckBox("Remove Game HUD")
         f_core.addWidget(self.chk_hud)
 
@@ -577,6 +752,22 @@ class MainWindow(QMainWindow):
         self.tabs_custom.addTab(t_out, "Outputs")
         
         side_layout.addWidget(self.tabs_custom)
+
+        # 2.5 SALIENCY MODEL STATUS (transparency: never analyze with a
+        # different backend than the user thinks is active)
+        grp_sal_status = QGroupBox("Saliency Model")
+        v_ss = QVBoxLayout()
+        self.lbl_sal_status = QLabel("")
+        self.lbl_sal_status.setWordWrap(True)
+        self.lbl_sal_status.setProperty("role", "subtitle")
+        self.btn_dl_weights = QPushButton("Download U2Net Weights (176 MB)")
+        self.btn_dl_weights.setProperty("variant", "warning")
+        self.btn_dl_weights.clicked.connect(self.start_weights_download)
+        v_ss.addWidget(self.lbl_sal_status)
+        v_ss.addWidget(self.btn_dl_weights)
+        grp_sal_status.setLayout(v_ss)
+        side_layout.addWidget(grp_sal_status)
+        self.refresh_saliency_status()
 
         side_layout.addStretch()
 
@@ -694,7 +885,7 @@ class MainWindow(QMainWindow):
         l_single.addWidget(self.btn_run)
         l_single.addStretch()
         
-        self.tabs_main.addTab(tab_single, "Single File")
+        self.tabs_main.addTab(tab_single, "Analyze One")
 
         # --- TAB 2: BATCH ---
         tab_batch = QWidget()
@@ -732,6 +923,23 @@ class MainWindow(QMainWindow):
 
         l_batch.addWidget(card_batch)
         
+        self.chk_batch_watch = QCheckBox(
+            "Keep watching — auto-analyze new files as they appear (for OBS captures)")
+        self.chk_batch_watch.setToolTip(
+            "Off: analyze what is in the folder now, then stop.\n"
+            "On:  stay running; each new recording is analyzed once it finishes\n"
+            "     writing, then moved into _done/. Press Stop to end.")
+        l_batch.addWidget(self.chk_batch_watch)
+
+        self.chk_batch_resume = QCheckBox(
+            "Resume — skip videos already completed (manifest.json present)")
+        self.chk_batch_resume.setChecked(True)
+        self.chk_batch_resume.setToolTip(
+            "Safe to leave on. Lets you stop a long corpus run and continue\n"
+            "later without re-analyzing finished videos.")
+        l_batch.addWidget(self.chk_batch_resume)
+
+        h_batch_btns = QHBoxLayout()
         self.btn_run_batch = QPushButton("▶ RUN BATCH")
         self.btn_run_batch.setFixedHeight(45)
         self.btn_run_batch.setStyleSheet("background-color: #d35400; color: white; font-weight: bold;")
@@ -740,42 +948,87 @@ class MainWindow(QMainWindow):
         self.btn_run_batch.setProperty("variant", "warning")
         self.btn_run_batch.setFixedHeight(50)
         self.btn_run_batch.setStyleSheet("")
-        l_batch.addWidget(self.btn_run_batch)
+        h_batch_btns.addWidget(self.btn_run_batch, stretch=1)
+        self.btn_stop_batch = QPushButton("⏹ Stop")
+        self.btn_stop_batch.setProperty("variant", "danger")
+        self.btn_stop_batch.setFixedHeight(50)
+        self.btn_stop_batch.setEnabled(False)
+        self.btn_stop_batch.clicked.connect(self.stop_batch)
+        h_batch_btns.addWidget(self.btn_stop_batch)
+        l_batch.addLayout(h_batch_btns)
         l_batch.addStretch()
         
-        self.tabs_main.addTab(tab_batch, "Batch Mode")
+        self.tabs_main.addTab(tab_batch, "Analyze Folder")
 
         # --- TAB 3: YOUTUBE ---
         tab_yt = QWidget()
         l_yt = QVBoxLayout(tab_yt)
         l_yt.setSpacing(16)
         
-        l_yt.addWidget(QLabel("<b>YouTube URL</b>"))
+        l_yt.addWidget(QLabel("<b>YouTube Queue</b> — one URL per line; add an optional "
+                              "clip range with <code>| 5:00-25:00</code>; playlists expand automatically"))
         self.txt_yt_url = QTextEdit()
-        self.txt_yt_url.setFixedHeight(40)
-        self.txt_yt_url.setPlaceholderText("Paste https://www.youtube.com/watch?v=... here")
-        self.txt_yt_url.setFixedHeight(64)
+        self.txt_yt_url.setPlaceholderText(
+            "https://www.youtube.com/watch?v=AAAA\n"
+            "https://www.youtube.com/watch?v=BBBB | 5:00-25:00\n"
+            "https://www.youtube.com/playlist?list=CCCC\n"
+            "# lines starting with # are ignored")
+        self.txt_yt_url.setMinimumHeight(140)
         l_yt.addWidget(self.txt_yt_url)
-        
+
+        h_yt_btns = QHBoxLayout()
+        # Age-restricted videos: YouTube only serves them to a signed-in
+        # account. Chromanator still does the downloading — it just borrows the
+        # proof-of-login from a browser you are already signed into.
+        h_cookie = QHBoxLayout()
+        h_cookie.addWidget(QLabel("Sign-in for age-restricted videos:"))
+        self.combo_cookies = QComboBox()
+        self.combo_cookies.addItems([
+            "Not needed (default)",
+            "Firefox  (recommended)",
+            "Chrome", "Edge", "Brave", "Chromium", "Opera", "Vivaldi",
+            "cookies.txt file…",
+        ])
+        self.combo_cookies.setToolTip(
+            "Only needed if a video fails with 'Sign in to confirm your age'.\n\n"
+            "Chromanator does the downloading either way — this just tells it\n"
+            "which browser to read your existing YouTube login from.\n\n"
+            "Firefox is recommended: Windows encrypts Chrome/Edge cookies in a\n"
+            "way that usually cannot be read.")
+        self.combo_cookies.currentTextChanged.connect(self.on_cookie_source_changed)
+        h_cookie.addWidget(self.combo_cookies, stretch=1)
+        self.lbl_cookie_file = QLabel("")
+        self.lbl_cookie_file.setWordWrap(True)
+        self.lbl_cookie_file.setProperty("role", "subtitle")
+        h_cookie.addWidget(self.lbl_cookie_file, stretch=1)
+        l_yt.addLayout(h_cookie)
+
         self.btn_run_yt = QPushButton("▶ DOWNLOAD & ANALYZE")
         self.btn_run_yt.setFixedHeight(45)
         self.btn_run_yt.setStyleSheet("background-color: #c0392b; color: white; font-weight: bold;")
         self.btn_run_yt.clicked.connect(self.start_yt)
-        self.btn_run_yt.setText("Download and Analyze")
+        self.btn_run_yt.setText("Run Queue")
         self.btn_run_yt.setProperty("variant", "danger")
         self.btn_run_yt.setFixedHeight(50)
         self.btn_run_yt.setStyleSheet("")
-        l_yt.addWidget(self.btn_run_yt)
+        h_yt_btns.addWidget(self.btn_run_yt, stretch=1)
+        self.btn_stop_yt = QPushButton("⏹ Stop")
+        self.btn_stop_yt.setProperty("variant", "danger")
+        self.btn_stop_yt.setFixedHeight(50)
+        self.btn_stop_yt.setEnabled(False)
+        self.btn_stop_yt.clicked.connect(self.stop_yt)
+        h_yt_btns.addWidget(self.btn_stop_yt)
+        l_yt.addLayout(h_yt_btns)
         l_yt.addStretch()
         
-        self.tabs_main.addTab(tab_yt, "YouTube")
+        self.tabs_main.addTab(tab_yt, "Analyze YouTube")
 
         # --- TAB 4: RESEARCH TOOLS ---
         tab_tools = QWidget()
         l_tools = QVBoxLayout(tab_tools)
         
         # Compare Tool
-        grp_cmp = QGroupBox("Research Comparison")
+        grp_cmp = QGroupBox("STEP 3 — Visual Comparison: A vs B figures")
         l_cmp = QVBoxLayout()
         
         h_ca = QHBoxLayout()
@@ -807,17 +1060,211 @@ class MainWindow(QMainWindow):
         grp_cmp.setLayout(l_cmp)
         l_tools.addWidget(grp_cmp)
         l_tools.addStretch()
-        
-        self.tabs_main.addTab(tab_tools, "Research Tools")
+        # NOTE: grp_cmp is re-parented into the Research tab below as step 3.
+        # It is not a separate tab any more — "Research Tools" vs "Research
+        # Pipeline" vs "Thesis Visuals" were three names for stages of one job.
+
+        # --- TAB: RESEARCH PIPELINE (everything the CLI tools do) ---
+        # Six stacked steps need ~1080px; a laptop tab area is ~350-450px, so
+        # without a scroll area the later steps (Validation, Calibration) are
+        # simply unreachable. Wrap the page rather than shrink the content.
+        tab_research_scroll = QScrollArea()
+        tab_research_scroll.setWidgetResizable(True)
+        tab_research_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        tab_research_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        tab_research = QWidget()
+        tab_research_scroll.setWidget(tab_research)
+        l_res = QVBoxLayout(tab_research)
+        l_res.setSpacing(14)
+
+        l_res.addWidget(QLabel("<b>Research Pipeline</b>"))
+        l_res.addWidget(QLabel(
+            "<i>Dataset folder = the group you analyzed (e.g. outputs/Games). "
+            "Every step writes into it and logs below.</i>"))
+
+        h_ds = QHBoxLayout()
+        self.btn_res_dataset = QPushButton("Dataset Folder (Group A)")
+        self.btn_res_dataset.setProperty("variant", "primary")
+        self.lbl_res_dataset = QLabel("None selected")
+        self.lbl_res_dataset.setWordWrap(True)
+        self.lbl_res_dataset.setProperty("role", "muted-path")
+        self.btn_res_dataset.clicked.connect(
+            lambda: self.select_folder_generic(self.lbl_res_dataset))
+        h_ds.addWidget(self.btn_res_dataset)
+        h_ds.addWidget(self.lbl_res_dataset)
+        l_res.addLayout(h_ds)
+
+        h_ds2 = QHBoxLayout()
+        self.btn_res_compare = QPushButton("Compare With (Group B, optional)")
+        self.btn_res_compare.setProperty("variant", "primary")
+        self.lbl_res_compare = QLabel("None selected")
+        self.lbl_res_compare.setWordWrap(True)
+        self.lbl_res_compare.setProperty("role", "muted-path")
+        self.btn_res_compare.clicked.connect(
+            lambda: self.select_folder_generic(self.lbl_res_compare))
+        h_ds2.addWidget(self.btn_res_compare)
+        h_ds2.addWidget(self.lbl_res_compare)
+        l_res.addLayout(h_ds2)
+
+        # Step 0 — study selection (one corpus can serve several articles)
+        grp_study = QGroupBox("STEP 0 — Study: which article are you building?")
+        v_st = QVBoxLayout()
+        v_st.addWidget(QLabel(
+            "<i>Each article has its own question, footage rule and title set. "
+            "Leave blank to use every analyzed title.</i>"))
+        h_st = QHBoxLayout()
+        h_st.addWidget(QLabel("Study:"))
+        self.combo_study = QComboBox()
+        self.combo_study.setEditable(True)
+        self.combo_study.setMinimumWidth(180)
+        h_st.addWidget(self.combo_study, stretch=1)
+        self.btn_study_new = QPushButton("New Study")
+        self.btn_study_new.clicked.connect(self.run_study_new)
+        self.btn_study_refresh = QPushButton("Refresh")
+        self.btn_study_refresh.clicked.connect(self.refresh_studies)
+        self.btn_study_open = QPushButton("Open Protocol")
+        self.btn_study_open.clicked.connect(self.open_study_protocol)
+        self.btn_study_check = QPushButton("Check Study")
+        self.btn_study_check.clicked.connect(self.run_study_check)
+        for b in (self.btn_study_new, self.btn_study_refresh,
+                  self.btn_study_open, self.btn_study_check):
+            h_st.addWidget(b)
+        v_st.addLayout(h_st)
+        grp_study.setLayout(v_st)
+        l_res.addWidget(grp_study)
+
+        # Step 1 — corpus metadata
+        grp_corpus = QGroupBox("STEP 1 — Corpus Metadata: declare what each title is")
+        v_c = QVBoxLayout()
+        h_c = QHBoxLayout()
+        self.btn_corpus_init = QPushButton("Create / Update corpus.csv")
+        self.btn_corpus_init.clicked.connect(self.run_corpus_init)
+        self.btn_corpus_open = QPushButton("Open corpus.csv")
+        self.btn_corpus_open.clicked.connect(self.open_corpus_file)
+        self.btn_corpus_check = QPushButton("Check corpus")
+        self.btn_corpus_check.clicked.connect(self.run_corpus_check)
+        for b in (self.btn_corpus_init, self.btn_corpus_open, self.btn_corpus_check):
+            h_c.addWidget(b)
+        v_c.addLayout(h_c)
+        v_c.addWidget(QLabel(
+            "<i>Fill the 'medium' column (Game / Movie) in Excel, then Check. "
+            "Titles without a medium are excluded from statistics.</i>"))
+        grp_corpus.setLayout(v_c)
+        l_res.addWidget(grp_corpus)
+
+        # Step 2 — analysis pipeline
+        grp_pipe = QGroupBox("STEP 2 — Results: statistics, tables and drafted text for the paper")
+        v_p = QVBoxLayout()
+        self.btn_run_pipeline = QPushButton("Generate Results & Article Outputs")
+        self.btn_run_pipeline.setProperty("variant", "success")
+        self.btn_run_pipeline.setFixedHeight(46)
+        self.btn_run_pipeline.clicked.connect(self.run_full_pipeline)
+        v_p.addWidget(self.btn_run_pipeline)
+        v_p.addWidget(QLabel(
+            "<i>Produces master CSV, comparison charts, Holm-corrected statistics, "
+            "LaTeX/Markdown tables, a drafted Results section, effect-size forest "
+            "plot and per-title small multiples.</i>"))
+        grp_pipe.setLayout(v_p)
+        l_res.addWidget(grp_pipe)
+
+        # Step 3 — validation
+        grp_val = QGroupBox("STEP 5 — Validation: evidence for the methods chapter")
+        v_v = QVBoxLayout()
+        h_v = QHBoxLayout()
+        self.btn_robustness = QPushButton("Backend Robustness Check")
+        self.btn_robustness.clicked.connect(self.run_robustness)
+        self.btn_dl_mit = QPushButton("Download Eye-Tracking Set")
+        self.btn_dl_mit.clicked.connect(self.run_download_mit)
+        self.btn_validate_sal = QPushButton("Validate Saliency vs Humans")
+        self.btn_validate_sal.clicked.connect(self.run_validate_saliency)
+        for b in (self.btn_robustness, self.btn_dl_mit, self.btn_validate_sal):
+            h_v.addWidget(b)
+        v_v.addLayout(h_v)
+        v_v.addWidget(QLabel(
+            "<i>Robustness = do conclusions survive changing the attention model. "
+            "Validation = how well the model predicts real human fixations.</i>"))
+        grp_val.setLayout(v_v)
+        self._grp_val = grp_val
+
+        # Step 4 — calibration
+        grp_cal = QGroupBox("STEP 6 — Report Calibration (optional)")
+        v_cal = QVBoxLayout()
+        self.btn_calibrate = QPushButton("Calibrate Report Language to This Corpus")
+        self.btn_calibrate.clicked.connect(self.run_calibrate)
+        v_cal.addWidget(self.btn_calibrate)
+        v_cal.addWidget(QLabel(
+            "<i>Replaces heuristic words ('muted', 'vivid') with quartiles from "
+            "your own dataset.</i>"))
+        grp_cal.setLayout(v_cal)
+        # Step 3b: the A-vs-B visual comparison (built above as grp_cmp)
+        l_res.addWidget(grp_cmp)
+        self._grp_cal = grp_cal
+
+        self.btn_res_stop = QPushButton("⏹ Stop Current Step")
+        self.btn_res_stop.setProperty("variant", "danger")
+        self.btn_res_stop.setEnabled(False)
+        self.btn_res_stop.clicked.connect(self.stop_research_task)
+
+        # grp_thesis (step 5) is constructed further down; the tail of this
+        # layout is finished there so the sections stay in workflow order.
+        self._l_res = l_res
+
+        self.tabs_main.addTab(tab_research_scroll, "Research")
+        self._research_buttons = []
+
+        # --- TAB: WATCH FOLDER (drop-and-forget intake) ---
+        tab_watch = QWidget()
+        l_watch = QVBoxLayout(tab_watch)
+        l_watch.setSpacing(14)
+        l_watch.addWidget(QLabel("<b>Watch Folder — auto-analyze recordings as they land</b>"))
+        l_watch.addWidget(QLabel(
+            "<i>Drop OBS captures or downloaded footage into the watched folder. "
+            "Each file is analyzed once it finishes writing, then moved to _done/. "
+            "Leave this running while you record.</i>"))
+
+        h_w = QHBoxLayout()
+        self.btn_watch_dir = QPushButton("Select Watch Folder")
+        self.btn_watch_dir.setProperty("variant", "primary")
+        self.lbl_watch_dir = QLabel("None selected")
+        self.lbl_watch_dir.setWordWrap(True)
+        self.lbl_watch_dir.setProperty("role", "muted-path")
+        self.btn_watch_dir.clicked.connect(lambda: self.select_folder_generic(self.lbl_watch_dir))
+        h_w.addWidget(self.btn_watch_dir)
+        h_w.addWidget(self.lbl_watch_dir)
+        l_watch.addLayout(h_w)
+
+        h_wb = QHBoxLayout()
+        self.btn_watch_start = QPushButton("▶ Start Watching")
+        self.btn_watch_start.setProperty("variant", "success")
+        self.btn_watch_start.setFixedHeight(50)
+        self.btn_watch_start.clicked.connect(self.start_watch)
+        h_wb.addWidget(self.btn_watch_start, stretch=1)
+        self.btn_watch_stop = QPushButton("⏹ Stop")
+        self.btn_watch_stop.setProperty("variant", "danger")
+        self.btn_watch_stop.setFixedHeight(50)
+        self.btn_watch_stop.setEnabled(False)
+        self.btn_watch_stop.clicked.connect(self.stop_watch)
+        h_wb.addWidget(self.btn_watch_stop)
+        l_watch.addLayout(h_wb)
+        l_watch.addStretch()
+
+        # Watch mode now lives inside "Analyze Folder" as a checkbox — it was the
+        # same action (point at a folder) with one extra behaviour (keep waiting),
+        # and having it as a separate tab made the two look like different jobs.
+        # The widgets remain constructed so the existing handlers stay valid.
+        tab_watch.setVisible(False)
 
         # --- TAB: THESIS VISUALS ---
-        tab_thesis = QWidget()
-        l_thesis = QVBoxLayout(tab_thesis)
-        l_thesis.setSpacing(16)
-        
-        l_thesis.addWidget(QLabel("<b>Thesis Information Design Visualizations</b>"))
-        l_thesis.addWidget(QLabel("<i>Select an analysis output folder (e.g. outputs/VideoName)</i>"))
-        
+        grp_thesis = QGroupBox("STEP 4 — Dataset Figures: presentation visuals for one dataset")
+        l_thesis = QVBoxLayout(grp_thesis)
+        l_thesis.setSpacing(10)
+
+        l_thesis.addWidget(QLabel(
+            "<i>Colour-signature map, dominant palette strip, hue heatmap and "
+            "warm/cool balance for a single analyzed dataset.</i>"))
+
         h_th = QHBoxLayout()
         self.btn_select_analysis = QPushButton("📂 Primary Dataset")
         self.lbl_analysis_path = QLabel("None selected")
@@ -851,9 +1298,13 @@ class MainWindow(QMainWindow):
         self.btn_run_thesis_vis.setFixedHeight(50)
         self.btn_run_thesis_vis.setStyleSheet("")
         l_thesis.addWidget(self.btn_run_thesis_vis)
-        l_thesis.addStretch()
-        
-        self.tabs_main.addTab(tab_thesis, "Thesis Visuals")
+
+        # Finish the Research tab: step 5, then the shared Stop button.
+        self._l_res.addWidget(grp_thesis)
+        self._l_res.addWidget(self._grp_val)
+        self._l_res.addWidget(self._grp_cal)
+        self._l_res.addWidget(self.btn_res_stop)
+        self._l_res.addStretch()
 
         # --- TAB 5: SOCIAL MEDIA ---
         tab_social = QWidget()
@@ -934,13 +1385,14 @@ class MainWindow(QMainWindow):
         l_art.addWidget(self.btn_gen_art)
         l_art.addStretch()
 
-        art_index = self.tabs_main.addTab(tab_art, "Art")
+        art_index = self.tabs_main.addTab(tab_art, "Artworks")
         social_index = self.tabs_main.indexOf(tab_social)
         if social_index != -1:
             self.tabs_main.removeTab(social_index)
             if art_index > social_index:
                 art_index -= 1
-        self.tabs_main.setCurrentIndex(art_index)
+        # Start on the primary workflow (Single File), not the Art tab
+        self.tabs_main.setCurrentIndex(0)
 
         content_layout.addWidget(self.tabs_main)
 
@@ -957,13 +1409,21 @@ class MainWindow(QMainWindow):
         self.lbl_progress_hint.setWordWrap(True)
         self.lbl_progress_hint.setProperty("role", "subtitle")
         content_layout.addWidget(self.lbl_progress_hint)
+        h_prog = QHBoxLayout()
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setFormat("%p%")
         self.progress_bar.setFixedHeight(34)
-        content_layout.addWidget(self.progress_bar)
+        h_prog.addWidget(self.progress_bar, stretch=1)
+        self.btn_open_out = QPushButton("📁 Open Results")
+        self.btn_open_out.setEnabled(False)
+        self.btn_open_out.setFixedHeight(34)
+        self.btn_open_out.clicked.connect(self.open_last_output)
+        h_prog.addWidget(self.btn_open_out)
+        content_layout.addLayout(h_prog)
+        self.last_output_dir = None
 
         main_layout.addWidget(content)
 
@@ -976,11 +1436,96 @@ class MainWindow(QMainWindow):
         # Initial Logic
         self.on_profile_change(self.combo_profile.currentText())
 
+    # --- Session persistence ---
+    def _load_session(self):
+        try:
+            import json
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _save_session(self):
+        try:
+            import json
+            data = {
+                "output_dir": self.output_dir,
+                "profile": self.combo_profile.currentText(),
+                "batch_input": self.lbl_batch_in.text(),
+                "res_dataset": self.lbl_res_dataset.text(),
+                "res_compare": self.lbl_res_compare.text(),
+                "watch_dir": self.lbl_watch_dir.text(),
+                "batch_resume": self.chk_batch_resume.isChecked(),
+            }
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass  # never let persistence failure break the app
+
+    def _apply_session(self):
+        s = self.session
+        if not s:
+            return
+        prof = s.get("profile")
+        if prof and prof in PROFILES:
+            self.combo_profile.setCurrentText(prof)
+        for key, widget in (("batch_input", self.lbl_batch_in),
+                            ("res_dataset", self.lbl_res_dataset),
+                            ("res_compare", self.lbl_res_compare),
+                            ("watch_dir", self.lbl_watch_dir)):
+            val = s.get(key)
+            if val and val not in ("None", "None selected") and os.path.isdir(val):
+                widget.setText(val)
+        if os.path.isdir(self.output_dir):
+            self.lbl_out_path.setText(self.output_dir)
+            self.lbl_batch_out.setText(self.output_dir)
+        self.chk_batch_resume.setChecked(bool(s.get("batch_resume", True)))
+        self.log("Restored previous session (folders and profile).")
+
+    def closeEvent(self, event):
+        self._save_session()
+        super().closeEvent(event)
+
     # --- Logic ---
     def log(self, msg):
         self.log_box.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
         sb = self.log_box.verticalScrollBar()
         sb.setValue(sb.maximum())
+
+    def refresh_saliency_status(self):
+        """Show whether the deep saliency model is actually available."""
+        if u2net_weights_available():
+            self.lbl_sal_status.setText(
+                "✅ U2Net weights installed — deep saliency (AI) is ACTIVE for "
+                "profiles that request it.")
+            self.btn_dl_weights.setVisible(False)
+        else:
+            self.lbl_sal_status.setText(
+                "⚠️ U2Net weights NOT installed. Analyses will fall back to the "
+                "spectral-residual algorithm (and say so in the log/manifest). "
+                "Download once to enable the neural saliency model.")
+            self.btn_dl_weights.setVisible(True)
+
+    def start_weights_download(self):
+        self.btn_dl_weights.setEnabled(False)
+        self.log("Downloading U2Net weights (~176 MB) from the official mirror...")
+        self.dl_worker = WeightsDownloadWorker()
+        self.dl_worker.progress_signal.connect(self.on_progress)
+        self.dl_worker.finished_signal.connect(self.on_weights_downloaded)
+        self.dl_worker.start()
+
+    def on_weights_downloaded(self, ok, msg):
+        self.btn_dl_weights.setEnabled(True)
+        self.log(("✅ " if ok else "❌ ") + msg)
+        self.refresh_saliency_status()
+        if ok:
+            self.status_bar.showMessage("U2Net ready")
+            self.progress_bar.setValue(0)
+            self.progress_bar.setFormat("%p%")
+
+    def _set_run_buttons_enabled(self, enabled: bool):
+        for b in (self.btn_run, self.btn_run_batch, self.btn_run_yt):
+            b.setEnabled(enabled)
 
     def update_system_stats(self):
         # CPU
@@ -1034,7 +1579,8 @@ class MainWindow(QMainWindow):
             self.log("❌ Error: Select a video first.")
             return
 
-        self.btn_run.setEnabled(False)
+        self._set_run_buttons_enabled(False)
+        self.btn_open_out.setEnabled(False)
         self.log(f"Starting {self.combo_profile.currentText()} Analysis...")
         self.progress_bar.setValue(0)
         self.lbl_progress_hint.setText("Analysis in progress. The session feed and status bar will update as processing moves through the pipeline.")
@@ -1050,6 +1596,7 @@ class MainWindow(QMainWindow):
             pc.cut_sensitivity = self.spin_sens.value()
             pc.palette_k = self.spin_pal_k.value()
             pc.detect_hud = self.chk_hud.isChecked()
+            pc.frames_per_scene = self.spin_frames_scene.value()
             pc.speed_multiplier = float(self.combo_speed.currentText().replace("x", ""))
             
             pc.saliency_backend = self.combo_sal.currentText()
@@ -1099,29 +1646,336 @@ class MainWindow(QMainWindow):
             self.log("❌ Select a valid input folder.")
             return
         
-        self.btn_run_batch.setEnabled(False)
-        self.log(f"Starting Batch Analysis ({self.combo_profile.currentText()})...")
+        self._set_run_buttons_enabled(False)
+        self.btn_stop_batch.setEnabled(True)
+        profile = self.combo_profile.currentText()
+
+        if self.chk_batch_watch.isChecked():
+            # Same folder, but stay running and pick up new drops.
+            self.log(f"Watching {inp} — new recordings will be analyzed "
+                     f"automatically ({profile}). Press Stop to end.")
+            self.lbl_progress_hint.setText(
+                "Watch mode active. Drop recordings into the folder; each is "
+                "analyzed once it finishes writing, then moved to _done/.")
+            self.worker = WatchWorker(inp, self.output_dir, profile)
+            self.worker.progress_signal.connect(self.on_progress)
+            self.worker.finished_signal.connect(self.on_watch_finished)
+            self.worker.error_signal.connect(self.on_error)
+            self.worker.start()
+            return
+
+        self.log(f"Starting Batch Analysis ({profile})...")
         self.lbl_progress_hint.setText("Batch processing started. Chromanator will report progress file by file.")
-        self.worker = BatchWorker(inp, self.output_dir, self.combo_profile.currentText())
+        self.worker = BatchWorker(inp, self.output_dir, profile,
+                                  resume=self.chk_batch_resume.isChecked())
         self.worker.progress_signal.connect(self.on_progress)
         self.worker.finished_signal.connect(self.on_batch_finished)
         self.worker.error_signal.connect(self.on_error)
         self.worker.start()
 
-    def start_yt(self):
-        url = self.txt_yt_url.toPlainText().strip()
-        if not url:
-            self.log("❌ Enter a YouTube URL.")
+    # ---------- Research pipeline ----------
+    def _research_dataset(self):
+        """Dataset folder for research steps; falls back to the global output dir."""
+        p = self.lbl_res_dataset.text()
+        if p and p != "None selected" and os.path.isdir(p):
+            return p
+        if os.path.isdir(self.output_dir):
+            self.log(f"No dataset folder chosen — using output folder: {self.output_dir}")
+            return self.output_dir
+        return None
+
+    def _research_compare(self):
+        p = self.lbl_res_compare.text()
+        return p if (p and p != "None selected" and os.path.isdir(p)) else None
+
+    def _all_research_buttons(self):
+        return [self.btn_corpus_init, self.btn_corpus_check, self.btn_run_pipeline,
+                self.btn_robustness, self.btn_dl_mit, self.btn_validate_sal,
+                self.btn_calibrate]
+
+    def _run_research(self, args, label, busy_hint=None):
+        if getattr(self, "research_worker", None) and self.research_worker.isRunning():
+            self.log("A research step is already running — wait or press Stop.")
             return
-            
-        self.btn_run_yt.setEnabled(False)
-        self.log(f"Downloading & Analyzing: {url}")
-        self.lbl_progress_hint.setText("YouTube intake started. Download progress and analysis updates will appear live.")
-        self.worker = YouTubeWorker(url, self.combo_profile.currentText(), self.output_dir)
+        for b in self._all_research_buttons():
+            b.setEnabled(False)
+        self.btn_res_stop.setEnabled(True)
+        self.log(f"▶ {label} ...")
+        if busy_hint:
+            self.lbl_progress_hint.setText(busy_hint)
+        self.progress_bar.setRange(0, 0)          # indeterminate while running
+        self.research_worker = CommandWorker(args, label)
+        self.research_worker.line_signal.connect(self.log)
+        self.research_worker.finished_signal.connect(self.on_research_finished)
+        self.research_worker.start()
+
+    def on_research_finished(self, code, label):
+        for b in self._all_research_buttons():
+            b.setEnabled(True)
+        self.btn_res_stop.setEnabled(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100 if code == 0 else 0)
+        if code == 0:
+            self.log(f"✅ {label} finished.")
+            self.status_bar.showMessage(f"{label} complete")
+            ds = self._research_dataset()
+            if ds:
+                self.last_output_dir = ds
+                self.btn_open_out.setEnabled(True)
+        else:
+            self.log(f"❌ {label} failed (exit {code}). See the log above.")
+            self.status_bar.showMessage(f"{label} failed")
+
+    def stop_research_task(self):
+        if getattr(self, "research_worker", None) and self.research_worker.isRunning():
+            self.research_worker.stop()
+            self.btn_res_stop.setEnabled(False)
+            self.log("Stopping current research step...")
+
+    # ---------- studies ----------
+    def _current_study(self):
+        s = self.combo_study.currentText().strip()
+        return s or None
+
+    def refresh_studies(self):
+        """List study folders under the dataset."""
+        ds = self._research_dataset()
+        self.combo_study.clear()
+        if not ds:
+            return
+        sdir = os.path.join(ds, "studies")
+        if os.path.isdir(sdir):
+            names = sorted(n for n in os.listdir(sdir)
+                           if os.path.isdir(os.path.join(sdir, n)))
+            self.combo_study.addItems([""] + names)
+            self.log(f"Found {len(names)} study/studies in {sdir}")
+        else:
+            self.log("No studies yet — click 'New Study' to create one.")
+
+    def run_study_new(self):
+        ds = self._research_dataset()
+        if not ds:
+            self.log("❌ Select a dataset folder first.")
+            return
+        from PyQt6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "New Study",
+                                        "Short name (e.g. pacing, saturation):")
+        if not ok or not name.strip():
+            return
+        question, _ = QInputDialog.getText(self, "New Study",
+                                           "Research question for this article:")
+        args = ["tools/study.py", "new", "-d", ds, "-n", name.strip()]
+        if question.strip():
+            args += ["-q", question.strip()]
+        self._run_research(args, f"Create study '{name.strip()}'")
+        self.combo_study.setCurrentText(name.strip())
+
+    def open_study_protocol(self):
+        ds = self._research_dataset()
+        study = self._current_study()
+        if not ds or not study:
+            self.log("❌ Select a dataset folder and a study first.")
+            return
+        path = os.path.join(ds, "studies", study, "protocol.md")
+        if not os.path.exists(path):
+            self.log(f"No protocol at {path} — create the study first.")
+            return
+        try:
+            os.startfile(path)
+            self.log(f"Opened {path} — fill in the sampling rule before analyzing.")
+        except Exception as e:
+            self.log(f"Could not open protocol: {e}")
+
+    def run_study_check(self):
+        ds = self._research_dataset()
+        study = self._current_study()
+        if not ds or not study:
+            self.log("❌ Select a dataset folder and a study first.")
+            return
+        self._run_research(["tools/study.py", "check", "-d", ds, "-n", study],
+                           f"Check study '{study}'")
+
+    def run_corpus_init(self):
+        ds = self._research_dataset()
+        if not ds:
+            self.log("❌ Select a dataset folder first.")
+            return
+        self._run_research(["tools/corpus.py", "init", "-d", ds],
+                           "Create/update corpus.csv")
+
+    def run_corpus_check(self):
+        ds = self._research_dataset()
+        if not ds:
+            self.log("❌ Select a dataset folder first.")
+            return
+        self._run_research(["tools/corpus.py", "check", "-d", ds], "Check corpus")
+
+    def open_corpus_file(self):
+        ds = self._research_dataset()
+        if not ds:
+            self.log("❌ Select a dataset folder first.")
+            return
+        path = os.path.join(ds, "corpus.csv")
+        if not os.path.exists(path):
+            self.log("corpus.csv does not exist yet — click 'Create / Update corpus.csv'.")
+            return
+        try:
+            os.startfile(path)
+            self.log(f"Opened {path}")
+        except Exception as e:
+            self.log(f"Could not open corpus.csv: {e}")
+
+    def run_full_pipeline(self):
+        ds = self._research_dataset()
+        if not ds:
+            self.log("❌ Select a dataset folder first.")
+            return
+        args = ["analyze.py", "-o", ds, "--skip-analysis"]
+        study = self._current_study()
+        if study:
+            args += ["--study", study]
+        cmp_dir = self._research_compare()
+        if cmp_dir:
+            args += ["--compare", cmp_dir]
+            label = "Results + statistics (two-group comparison)"
+        else:
+            label = "Results + article outputs (single group)"
+        if study:
+            label += f" — study '{study}'"
+        self._run_research(args, label,
+                           "Building master dataset, charts, statistics and "
+                           "article-ready files.")
+
+    def run_robustness(self):
+        ds = self._research_dataset()
+        if not ds:
+            self.log("❌ Select a dataset folder first.")
+            return
+        out = os.path.join(ds, "robustness_report.csv")
+        self._run_research(
+            ["tools/robustness_check.py", "-i", ds, "-n", "50", "-o", out],
+            "Backend robustness check",
+            "Comparing metrics under both saliency backends.")
+
+    def run_download_mit(self):
+        self._run_research(
+            ["tools/validate_saliency.py", "--download", "-d", "data/mit1003"],
+            "Download eye-tracking dataset (~245 MB)",
+            "Downloading MIT1003 benchmark. This runs once.")
+
+    def run_validate_saliency(self):
+        ds = self._research_dataset() or os.getcwd()
+        out = os.path.join(ds, "saliency_validation")
+        self._run_research(
+            ["tools/validate_saliency.py", "-d", "data/mit1003", "-n", "120",
+             "-o", out],
+            "Saliency validation vs human fixations",
+            "Scoring the attention model against human eye-tracking data.")
+
+    def run_calibrate(self):
+        ds = self._research_dataset()
+        if not ds:
+            self.log("❌ Select a dataset folder first.")
+            return
+        master = os.path.join(ds, "master_thesis_data.csv")
+        if not os.path.exists(master):
+            self.log("❌ master_thesis_data.csv not found — run step 2 first.")
+            return
+        self._run_research(["tools/calibrate_reporting.py", "-i", master],
+                           "Calibrate report language")
+
+    def start_watch(self):
+        wdir = self.lbl_watch_dir.text()
+        if wdir == "None selected" or not os.path.isdir(wdir):
+            self.log("❌ Select a valid folder to watch.")
+            return
+        self._set_run_buttons_enabled(False)
+        self.btn_watch_start.setEnabled(False)
+        self.btn_watch_stop.setEnabled(True)
+        self.log(f"Watching {wdir} — drop videos in; they analyze automatically.")
+        self.lbl_progress_hint.setText(
+            "Watch mode active. New recordings are analyzed as soon as they finish writing.")
+        self.worker = WatchWorker(wdir, self.output_dir, self.combo_profile.currentText())
+        self.worker.progress_signal.connect(self.on_progress)
+        self.worker.finished_signal.connect(self.on_watch_finished)
+        self.worker.error_signal.connect(self.on_error)
+        self.worker.start()
+
+    def stop_watch(self):
+        if isinstance(self.worker, WatchWorker) and self.worker.isRunning():
+            self.worker.stop_requested = True
+            self.btn_watch_stop.setEnabled(False)
+            self.log("Stopping watch mode after the current file...")
+
+    def on_watch_finished(self, res):
+        self._set_run_buttons_enabled(True)
+        self.btn_watch_start.setEnabled(True)
+        self.btn_watch_stop.setEnabled(False)
+        self.log(f"✅ Watch stopped. {res.get('completed', 0)} analyzed, "
+                 f"{res.get('failed', 0)} failed.")
+        if os.path.isdir(self.output_dir):
+            self.last_output_dir = self.output_dir
+            self.btn_open_out.setEnabled(True)
+        self.status_bar.showMessage("Watch mode stopped")
+
+    def stop_batch(self):
+        if isinstance(self.worker, BatchWorker) and self.worker.isRunning():
+            self.worker.stop_requested = True
+            self.btn_stop_batch.setEnabled(False)
+            self.log("Stop requested — finishing the current video, then stopping. "
+                     "(Progress is checkpointed; you can resume later.)")
+
+    def start_yt(self):
+        lines = [l for l in self.txt_yt_url.toPlainText().splitlines() if l.strip()]
+        if not lines:
+            self.log("❌ Enter at least one YouTube URL.")
+            return
+
+        self._set_run_buttons_enabled(False)
+        self.btn_stop_yt.setEnabled(True)
+        n = len([l for l in lines if not l.strip().startswith('#')])
+        self.log(f"Starting YouTube queue ({n} line(s), profile: {self.combo_profile.currentText()})...")
+        self.lbl_progress_hint.setText("YouTube queue running. Each video is downloaded, analyzed, and deleted before the next starts.")
+        browser = self._selected_cookie_browser()
+        if browser:
+            self.log(f"Using {browser} cookies for age-restricted videos "
+                     f"(close {browser} first if it fails).")
+        self.worker = YouTubeWorker(lines, self.combo_profile.currentText(),
+                                    self.output_dir, cookies_from_browser=browser)
         self.worker.progress_signal.connect(self.on_progress)
         self.worker.finished_signal.connect(self.on_yt_finished)
         self.worker.error_signal.connect(self.on_error)
         self.worker.start()
+
+    def on_cookie_source_changed(self, text):
+        """Pick a cookies.txt file, or clear it when a browser is chosen."""
+        if text.startswith("cookies.txt"):
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Select cookies.txt", "", "Cookies (*.txt);;All files (*)")
+            if path:
+                self.cookie_file = path
+                self.lbl_cookie_file.setText(os.path.basename(path))
+                os.environ["CHROMANATOR_COOKIES"] = path
+                self.log(f"Using cookie file: {path}")
+            else:
+                self.combo_cookies.setCurrentIndex(0)
+        else:
+            self.cookie_file = None
+            self.lbl_cookie_file.setText("")
+            os.environ.pop("CHROMANATOR_COOKIES", None)
+
+    def _selected_cookie_browser(self):
+        """Return the yt-dlp browser key, or None for auto/none."""
+        text = self.combo_cookies.currentText()
+        if text.startswith("Not needed") or text.startswith("cookies.txt"):
+            return None
+        return text.split()[0].lower()
+
+    def stop_yt(self):
+        if isinstance(self.worker, YouTubeWorker) and self.worker.isRunning():
+            self.worker.stop_requested = True
+            self.btn_stop_yt.setEnabled(False)
+            self.log("Stop requested — finishing the current video, then stopping.")
 
     def start_compare(self):
         fa = self.lbl_fa.text()
@@ -1215,14 +2069,28 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage("Art Generated")
 
     def on_batch_finished(self, res):
-        self.btn_run_batch.setEnabled(True)
+        self._set_run_buttons_enabled(True)
+        self.btn_stop_batch.setEnabled(False)
         self.log(f"✅ Batch Complete! {res['success']} success, {res['failed']} failed.")
+        if os.path.isdir(self.output_dir):
+            self.last_output_dir = self.output_dir
+            self.btn_open_out.setEnabled(True)
         self.status_bar.showMessage("Batch Complete")
 
     def on_yt_finished(self, res):
-        self.btn_run_yt.setEnabled(True)
-        self.log("✅ YouTube Analysis Complete.")
-        self.status_bar.showMessage("YouTube Complete")
+        self._set_run_buttons_enabled(True)
+        self.btn_stop_yt.setEnabled(False)
+        done, total, failed = res.get('completed', 0), res.get('total', 0), res.get('failed', 0)
+        self.log(f"✅ YouTube queue finished: {done}/{total} analyzed, {failed} failed.")
+        for err in res.get('errors', []):
+            self.log(f"  ⚠️ {err}")
+        req, act = res.get('requested'), res.get('active')
+        if req and act and act != req:
+            self.log(f"⚠️ SALIENCY FALLBACK during queue: requested '{req}', ran '{act}'.")
+        if os.path.isdir(self.output_dir):
+            self.last_output_dir = self.output_dir
+            self.btn_open_out.setEnabled(True)
+        self.status_bar.showMessage("YouTube Queue Complete")
 
     def on_thesis_finished(self, msg):
         self.btn_run_cmp.setEnabled(True)
@@ -1237,23 +2105,82 @@ class MainWindow(QMainWindow):
     def on_finished(self, res):
         self.progress_bar.setValue(100)
         self.progress_bar.setFormat("Completed")
-        
+
         duration = time.time() - self.run_start_time
         mins = int(duration // 60)
         secs = int(duration % 60)
         time_str = f"{mins}m {secs}s"
-        
+
         scene_count = res.get('scenes', 0)
         msg = f"Analysis Completed in {time_str}. Processed {scene_count} items."
-        
+
+        # Surface which saliency backend ACTUALLY ran (methodology honesty)
+        req, act = res.get('requested'), res.get('active')
+        if act:
+            if req and act != req:
+                self.log(f"⚠️ SALIENCY FALLBACK: requested '{req}' but ran with "
+                         f"'{act}'. {res.get('message', '')}")
+                self.log("⚠️ Note this in your methodology, or install U2Net "
+                         "weights (sidebar) and re-run.")
+            else:
+                self.log(f"Saliency backend used: {act}")
+            if res.get('fallback_count', 0) > 0:
+                self.log(f"⚠️ Runtime fallbacks on {res['fallback_count']} frame(s).")
+
+        out_dir = res.get('output_dir')
+        if out_dir and os.path.isdir(out_dir):
+            self.last_output_dir = out_dir
+            self.btn_open_out.setEnabled(True)
+            self._report_scene_quality(out_dir)
+
         self.status_bar.showMessage(msg)
         self.log(f"✅ {msg}")
-        self.btn_run.setEnabled(True)
+        self._set_run_buttons_enabled(True)
+
+    def _report_scene_quality(self, out_dir):
+        """Surface data-quality facts the user would otherwise have to dig for."""
+        try:
+            import pandas as pd
+            import json
+            csv_p = os.path.join(out_dir, "Data", "scenes.csv")
+            if not os.path.exists(csv_p):
+                return
+            df = pd.read_csv(csv_p)
+            if 'low_signal' in df.columns:
+                n = int(df['low_signal'].fillna(False).astype(bool).sum())
+                if n:
+                    self.log(f"⚠️ {n}/{len(df)} scenes are near-black (fades/title "
+                             f"cards) — flagged and excluded from statistics.")
+            if 'avg_L_sd_within' in df.columns and df['avg_L_sd_within'].notna().any():
+                sd = float(df['avg_L_sd_within'].mean())
+                if sd > 12:
+                    self.log(f"⚠️ High within-scene variation (mean SD L*={sd:.1f}): "
+                             f"scenes are visually unstable — consider raising "
+                             f"Frames per Scene or cut sensitivity.")
+            man_p = os.path.join(out_dir, "Data", "manifest.json")
+            if os.path.exists(man_p):
+                man = json.load(open(man_p, encoding="utf-8"))
+                lb = man.get("letterbox_crop", {})
+                if lb.get("top") or lb.get("left"):
+                    self.log(f"Letterbox removed: top/bottom {lb.get('top',0)}/"
+                             f"{lb.get('bottom',0)} px, left/right {lb.get('left',0)}/"
+                             f"{lb.get('right',0)} px.")
+                if man.get("source", {}).get("possible_hdr"):
+                    self.log("⚠️ Source may be HDR — colour values are not directly "
+                             "comparable with SDR sources. Note in limitations.")
+        except Exception:
+            pass
+
+    def open_last_output(self):
+        if self.last_output_dir and os.path.isdir(self.last_output_dir):
+            os.startfile(self.last_output_dir)
 
     def on_error(self, err):
         self.log(f"❌ CRITICAL ERROR: {err}")
         self.status_bar.showMessage("Analysis Failed")
-        self.btn_run.setEnabled(True)
+        self.progress_bar.setFormat("Failed — see log")
+        self._set_run_buttons_enabled(True)
+        self.btn_stop_batch.setEnabled(False)
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)

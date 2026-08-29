@@ -1,0 +1,5 @@
+﻿,AUC_Judd,AUC_Judd,AUC_Judd,NSS,NSS,NSS,CC,CC,CC,SIM,SIM,SIM
+,mean,std,count,mean,std,count,mean,std,count,mean,std,count
+backend,,,,,,,,,,,,
+spectral_residual,0.6784,0.129,120,0.5668,0.6043,120,0.1505,0.1263,120,0.249,0.076,120
+u2net,0.7486,0.1408,120,0.9869,0.9906,120,0.2775,0.1977,120,0.2917,0.1277,120

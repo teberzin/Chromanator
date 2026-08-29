@@ -86,8 +86,13 @@ def _imwrite_rgb(path: str, arr_uint8_rgb: np.ndarray) -> None:
             return
         except Exception:
             pass
-    # Last resort: numpy .npy (ensures nothing ever silently disappears)
+    # Last resort: numpy .npy. Warn loudly — otherwise a run "succeeds" while
+    # producing .npy files no viewer can open, and the loss is only noticed
+    # much later when the figures are needed.
     np.save(path + ".npy", arr_uint8_rgb)
+    print(f"WARNING: no image encoder available for {os.path.basename(path)}; "
+          f"saved raw array as {os.path.basename(path)}.npy instead. "
+          f"Install Pillow or imageio to get real images.")
 
 
 # ------- NEW: route-aware save helpers -------

@@ -1,3 +1,8 @@
+# Must precede any OpenCV import: FFmpeg reads its log level once, at load.
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))) if _os.path.basename(_os.path.dirname(_os.path.abspath(__file__))) == 'tools' else _os.path.dirname(_os.path.abspath(__file__)))
+import core._bootstrap  # noqa: F401  (sets OPENCV_FFMPEG_LOGLEVEL)
+
 import os
 import sys
 import argparse
@@ -8,7 +13,7 @@ from glob import glob
 
 # Add core to path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from core.utils import safe_name
+from core.utils import safe_name, enable_utf8_console
 
 def create_social_card(output_dir, video_name, scene_index=None, mode="scene"):
     """
@@ -143,6 +148,7 @@ def create_social_card(output_dir, video_name, scene_index=None, mode="scene"):
 
 
 if __name__ == "__main__":
+    enable_utf8_console()
     parser = argparse.ArgumentParser()
     parser.add_argument("--dir", "-d", required=True, help="Outputs folder")
     parser.add_argument("--video", "-v", required=True, help="Name of the video folder (e.g. 'The_Matrix')")

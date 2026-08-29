@@ -1,8 +1,29 @@
 import os
 import re
+import sys
 import logging
 from typing import Tuple
 import colorsys
+
+# ----------------------------------------------------------------------
+# Console Utilities
+# ----------------------------------------------------------------------
+
+def enable_utf8_console() -> None:
+    """
+    Make stdout/stderr UTF-8 tolerant.
+
+    Windows consoles default to cp1252, so a single emoji in a progress message
+    (e.g. the checkmark in aggregate_results) raises UnicodeEncodeError and kills
+    the script — which previously aborted the whole analyze.py pipeline.
+    Call this at the top of every CLI entry point.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
 
 # ----------------------------------------------------------------------
 # Directory / Path Utilities

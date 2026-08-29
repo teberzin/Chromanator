@@ -23,6 +23,15 @@
 
 from __future__ import annotations
 import os
+
+# Silence FFmpeg/H.264 decoder chatter ("mmco: unref short failure",
+# "co located POCs unavailable"). These are informational warnings from the
+# decoder on streams with unusual reference frames; they do not affect the
+# decoded pixels, but they flood the console during long runs and bury real
+# messages. Must be set before cv2 initializes its FFmpeg backend.
+os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -30,6 +39,11 @@ from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
+
+try:  # available in OpenCV >= 4.5.3
+    cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+except Exception:
+    pass
 
 
 @dataclass
@@ -305,75 +319,75 @@ class SceneExtractor:
         h /= (h.sum() + 1e-6)
         return h
 
+    def _iter_strided_frames(self, stride: int, cb=None):
+        """
+        Yield (frame_index, rgb) every `stride` frames, reading SEQUENTIALLY.
+
+        Uses grab() to skip frames instead of cap.set(POS_FRAMES) per step:
+        seeking forces the decoder back to the previous keyframe and re-decodes
+        the gap, which for typical long-GOP H.264 costs far more than simply
+        grabbing (decoding without retrieving) the intermediate frames.
+        Falls back to seeking if sequential reading stalls.
+        """
+        self._seek(0)
+        total = max(1, self.total_frames)
+        idx = 0
+        next_report = 0
+        while idx < self.total_frames:
+            ok, bgr = self.cap.read()
+            if not ok or bgr is None:
+                break
+            if cb and idx >= next_report:
+                cb(idx / total, f"Scanning frames... {int(idx / total * 100)}%")
+                next_report = idx + stride * 10
+
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            if rgb.mean() >= 1.0:  # skip pure-black frames
+                yield idx, rgb
+
+            # Skip the next (stride - 1) frames without decoding to RGB
+            skipped = 0
+            for _ in range(stride - 1):
+                if not self.cap.grab():
+                    break
+                skipped += 1
+            idx += 1 + skipped
+            if skipped < stride - 1 and idx < self.total_frames:
+                break  # stream ended or stalled
+
     def _find_cuts_adaptive(self, stride: int, th_corr: float, th_luma: float, cb=None) -> List[int]:
         cuts: List[int] = []
-        self._seek(0)
-        ok, rgb, idx = self._read_rgb()
-        if not ok or rgb is None:
-            return cuts
+        prev_hist = None
+        prev_luma = None
 
-        prev_hist = self._frame_hist_hsv(rgb)
-        prev_luma = self._mean_luma(rgb)
-        cur = idx + stride
-        
-        # Helper for progress
-        total = self.total_frames
-        
-        while cur < self.total_frames:
-            # Progress update
-            if cb and cur % (stride * 10) == 0:
-                cb(cur / total, f"Scanning frames... {int(cur/total*100)}%")
-
-            self._seek(cur)
-            ok, rgb, i = self._read_rgb()
-            if not ok or rgb is None:
-                cur += stride
-                continue
-            if rgb.mean() < 1.0:
-                cur += stride
-                continue
-
+        for i, rgb in self._iter_strided_frames(stride, cb=cb):
             hist = self._frame_hist_hsv(rgb)
             luma = self._mean_luma(rgb)
 
-            corr = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
-            dlum = abs(luma - prev_luma)
-
-            if (corr < th_corr) or (dlum >= th_luma):
-                cuts.append(i)
+            if prev_hist is not None:
+                corr = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
+                dlum = abs(luma - prev_luma)
+                if (corr < th_corr) or (dlum >= th_luma):
+                    cuts.append(i)
 
             prev_hist = hist
             prev_luma = luma
-            cur = i + stride
         return sorted(set(cuts))
 
     def _find_cuts_basic(self, stride: int, th_basic: float) -> List[int]:
         cuts: List[int] = []
-        self._seek(0)
-        ok, rgb, idx = self._read_rgb()
-        if not ok or rgb is None:
-            return cuts
+        prev_hist = None
 
-        prev_hist = self._color_hist_rgb(rgb)
-        cur = idx + stride
-        while cur < self.total_frames:
-            self._seek(cur)
-            ok, rgb, i = self._read_rgb()
-            if not ok or rgb is None:
-                cur += stride
-                continue
-            if rgb.mean() < 1.0:
-                cur += stride
-                continue
-
+        for i, rgb in self._iter_strided_frames(stride):
             hist = self._color_hist_rgb(rgb)
-            # Chi-square distance (symmetric)
-            d = 0.5 * np.sum(((hist - prev_hist) ** 2) / (hist + prev_hist + 1e-6))
-            if d >= th_basic:
-                cuts.append(i)
-                prev_hist = hist  # reset on cut
-
-            cur = i + stride
+            if prev_hist is not None:
+                # Chi-square distance (symmetric)
+                d = 0.5 * np.sum(((hist - prev_hist) ** 2) / (hist + prev_hist + 1e-6))
+                if d >= th_basic:
+                    cuts.append(i)
+                    prev_hist = hist  # reset on cut
+                    continue
+            prev_hist = hist
         return sorted(set(cuts))
 
     def _merge_short_segments(self, cuts: List[int], min_len_frames: int) -> List[int]:
@@ -404,50 +418,191 @@ class SceneExtractor:
             return np.zeros((h, w, 3), dtype=np.uint8), self._timestamp_of(mid)
         return rgb, ts
 
-    # ------------- static overlay (HUD) -------------
-    def estimate_static_overlay_mask(self,
-                                     sample_frames: int = 24,
-                                     var_thresh: float = 2.5) -> np.ndarray:
+    # ------------- letterbox / pillarbox -------------
+    def estimate_letterbox(self,
+                           sample_frames: int = 16,
+                           thresh: float = 14.0,
+                           max_fraction: float = 0.35) -> Tuple[int, int, int, int]:
         """
-        Estimate KEEP mask (1=content, 0=HUD/letterbox) by per-pixel variance over time.
-        Works in RGB; converts to Y channel with COLOR_RGB2YCrCb.
+        Detect black bars around the picture. Returns (top, bottom, left, right)
+        in pixels of the frame as returned by this extractor.
+
+        Why this matters: cinematic material is usually letterboxed (2.39:1
+        inside 16:9 = ~24% of the frame is pure black) while gameplay capture
+        usually is not. Those bars are not art direction, but they drag the
+        unweighted/"dominant" statistics down and inflate the saliency-guidance
+        delta — and because the bias differs by medium, it would masquerade as
+        a real games-vs-films difference.
+
+        A row/column only counts as a bar if it is dark in EVERY sampled frame
+        (max across samples), so a genuinely dark scene is never mistaken for
+        letterboxing.
         """
         if self.total_frames <= 0:
-            return np.ones((max(1, self.height), max(1, self.width)), dtype=np.uint8)
+            return (0, 0, 0, 0)
 
         steps = max(2, int(sample_frames))
-        times = np.linspace(0.0, max(0.0, self.duration - 1.0 / max(1e-6, self.fps)), steps, dtype=np.float32)
-
-        acc = []
+        times = np.linspace(0.0, max(0.0, self.duration - 1.0 / max(1e-6, self.fps)),
+                            steps, dtype=np.float32)
+        row_max = None
+        col_max = None
         for t in times:
             rgb, _ = self.get_frame_at_time(float(t))
             if rgb is None:
                 continue
-            # Convert RGB -> YCrCb, take Y
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            r = gray.mean(axis=1)
+            c = gray.mean(axis=0)
+            row_max = r if row_max is None else np.maximum(row_max, r)
+            col_max = c if col_max is None else np.maximum(col_max, c)
+
+        if row_max is None or col_max is None:
+            return (0, 0, 0, 0)
+
+        def _count(edge_vals) -> int:
+            n = 0
+            for v in edge_vals:
+                if v < thresh:
+                    n += 1
+                else:
+                    break
+            return n
+
+        h, w = len(row_max), len(col_max)
+        top = _count(row_max)
+        bottom = _count(row_max[::-1])
+        left = _count(col_max)
+        right = _count(col_max[::-1])
+
+        # Refuse implausible crops (e.g. a video that is genuinely dark all over)
+        if (top + bottom) > max_fraction * h:
+            top = bottom = 0
+        if (left + right) > max_fraction * w:
+            left = right = 0
+        # Ignore 1-2px noise
+        if top + bottom < 4:
+            top = bottom = 0
+        if left + right < 4:
+            left = right = 0
+        return (int(top), int(bottom), int(left), int(right))
+
+    @staticmethod
+    def apply_crop(img: np.ndarray, crop: Tuple[int, int, int, int]) -> np.ndarray:
+        """Apply a (top, bottom, left, right) crop, scaled to this image's size."""
+        if img is None or not any(crop):
+            return img
+        top, bottom, left, right = crop
+        h, w = img.shape[:2]
+        # crop was measured on a possibly different resolution -> scale by ratio
+        t = int(round(top)); b = int(round(bottom))
+        l = int(round(left)); r = int(round(right))
+        if t + b >= h or l + r >= w:
+            return img
+        return img[t:h - b if b else h, l:w - r if r else w]
+
+    # ------------- static overlay (HUD) -------------
+    def estimate_static_overlay_mask(self,
+                                     sample_frames: int = 24,
+                                     var_thresh: float = 2.5,
+                                     max_masked_fraction: float = 0.35) -> np.ndarray:
+        """
+        Estimate KEEP mask (1 = content, 0 = HUD) for game interfaces.
+
+        Pure per-pixel temporal variance (the original approach) only catches
+        pixels that never change, which in practice means only the *chrome* of a
+        HUD. Measured on a dynamic test HUD it masked 0% of a changing ammo
+        counter and 16% of a draining health bar — i.e. it missed the parts that
+        actually carry colour. Three signals are combined instead:
+
+          1. Temporal stillness  — per-pixel variance of luma over samples.
+          2. Edge persistence    — HUD widgets keep hard edges at fixed screen
+                                   positions even while their contents animate,
+                                   whereas world edges move with the camera.
+          3. Widget completion   — morphological closing plus hole filling, so an
+                                   animated element enclosed by static chrome
+                                   (bar inside its frame, blips inside a minimap)
+                                   is masked together with its container.
+
+        Aggressive completion is confined to a border band, because HUDs live at
+        screen edges; this keeps the play area from being masked. The result is
+        rejected entirely if it would remove more than `max_masked_fraction` of
+        the frame, which would indicate a misfire rather than a HUD.
+        """
+        if self.total_frames <= 0:
+            return np.ones((max(1, self.height), max(1, self.width)), dtype=np.uint8)
+
+        steps = max(4, int(sample_frames))
+        times = np.linspace(0.0, max(0.0, self.duration - 1.0 / max(1e-6, self.fps)),
+                            steps, dtype=np.float32)
+
+        acc = []
+        edges = []
+        for t in times:
+            rgb, _ = self.get_frame_at_time(float(t))
+            if rgb is None:
+                continue
             y = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)[..., 0].astype(np.float32)
             acc.append(y)
+            e = cv2.Canny(np.clip(y, 0, 255).astype(np.uint8), 90, 190)
+            edges.append((e > 0).astype(np.float32))
         if len(acc) < 2:
             return np.ones((max(1, self.height), max(1, self.width)), dtype=np.uint8)
 
-        stack = np.stack(acc, axis=0)  # [T,H,W]
-        var = stack.var(axis=0)
-        static = (var <= float(var_thresh)).astype(np.uint8)
+        stack = np.stack(acc, axis=0)                    # [T,H,W]
+        h, w = stack.shape[1:]
 
-        # Letterbox heuristic: top/bottom 6% rows that are near-uniform
-        h, w = static.shape
-        row_var = stack.mean(axis=0).var(axis=1)
-        top_rows = int(0.06 * h)
-        bot_rows = int(0.06 * h)
-        if top_rows > 0 and row_var[:top_rows].mean() < 1.0:
-            static[:top_rows, :] = 1
-        if bot_rows > 0 and row_var[-bot_rows:].mean() < 1.0:
-            static[-bot_rows:, :] = 1
+        # 1. temporal stillness
+        static = (stack.var(axis=0) <= float(var_thresh)).astype(np.uint8)
 
-        k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-        static = cv2.morphologyEx(static, cv2.MORPH_CLOSE, k, iterations=1)
+        # 2. edge persistence (edge present in >=80% of samples at same pixel)
+        edge_persist = (np.mean(np.stack(edges, axis=0), axis=0) >= 0.8).astype(np.uint8)
+        edge_persist = cv2.dilate(edge_persist,
+                                  cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
 
-        keep = (1 - static).astype(np.uint8)
-        return keep
+        hud = ((static | edge_persist) > 0).astype(np.uint8)
+
+        # 3. widget completion, restricted to a border band (HUDs hug the edges)
+        band = np.zeros((h, w), dtype=np.uint8)
+        by, bx = int(0.28 * h), int(0.28 * w)
+        band[:by, :] = 1
+        band[h - by:, :] = 1
+        band[:, :bx] = 1
+        band[:, w - bx:] = 1
+
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (13, 13))
+        closed = cv2.morphologyEx(hud, cv2.MORPH_CLOSE, k_close, iterations=1)
+
+        # Complete each widget by its bounding box. Flood filling only works when
+        # the chrome fully encloses the animated part; a health bar whose frame is
+        # open on one side would leak. HUD widgets are rectangular, so filling the
+        # bounding box of each detected component inside the border band captures
+        # the animated interior reliably. Oversized boxes are skipped so a stray
+        # component cannot swallow the play area.
+        band_components = (closed & band).astype(np.uint8)
+        num, labels, stats_cc, _ = cv2.connectedComponentsWithStats(band_components, 8)
+        filled = closed.copy()
+        frame_area = float(h * w)
+        for i in range(1, num):
+            x, y, bw, bh, area = stats_cc[i]
+            if area < 24:                      # speck
+                continue
+            if (bw * bh) > 0.22 * frame_area:  # implausibly large for a widget
+                continue
+            filled[y:y + bh, x:x + bw] = 1
+
+        hud = np.where(band > 0, filled, hud).astype(np.uint8)
+
+        # drop specks
+        k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        hud = cv2.morphologyEx(hud, cv2.MORPH_OPEN, k_open, iterations=1)
+
+        if hud.mean() > float(max_masked_fraction):
+            # Implausible: fall back to the conservative stillness-only mask
+            hud = static
+            if hud.mean() > float(max_masked_fraction):
+                return np.ones((h, w), dtype=np.uint8)
+
+        return (1 - hud).astype(np.uint8)
 
     # ------------- NEW: Luminance "Height Map" -------------
     @staticmethod

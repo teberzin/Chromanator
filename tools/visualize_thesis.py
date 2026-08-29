@@ -1,5 +1,8 @@
 import os
 import sys
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -8,6 +11,10 @@ import argparse
 import glob
 from scipy import stats
 import matplotlib.colors as mcolors
+
+from core.stats_utils import (
+    compare_groups, holm_bonferroni, interpret_g, power_note, apa_sentence
+)
 
 # --- 1. AESTHETIC & TYPOGRAPHIC OVERHAUL ---
 # Custom Cinematic Palette (Dark Slate Blue & Pumpkin Orange)
@@ -211,26 +218,31 @@ def create_scene_heatmap(pal_df, output_path, title="Scene Chromatic Identity Ma
     save_figure(fig, output_path)
 
 def create_regime_map(scenes_df, output_path, title="Luminance and Chroma Visual Regimes"):
-    """Enhanced scatter with quadrant backgrounds."""
+    """Enhanced scatter with quadrant backgrounds.
+
+    Chroma midline is 30 (matching the narrative bins: <10 desaturated,
+    <30 muted, <50 moderate, >=50 vivid); typical filmic C* lives in 0-60.
+    """
+    C_MID, C_MAX = 30, 80
     fig, ax = plt.subplots(figsize=(8, 8))
-    
+
     # Quadrant Backgrounds
-    ax.add_patch(plt.Rectangle((0, 50), 50, 50, color="#E74C3C", alpha=0.05)) # Dark/Vivid
-    ax.add_patch(plt.Rectangle((50, 50), 50, 50, color="#F1C40F", alpha=0.05)) # Bright/Vivid
-    ax.add_patch(plt.Rectangle((0, 0), 50, 50, color="#2C3E50", alpha=0.05))   # Dark/Muted
-    ax.add_patch(plt.Rectangle((50, 0), 50, 50, color="#ECF0F1", alpha=0.05))  # Bright/Muted
-    
+    ax.add_patch(plt.Rectangle((0, C_MID), 50, C_MAX - C_MID, color="#E74C3C", alpha=0.05)) # Dark/Vivid
+    ax.add_patch(plt.Rectangle((50, C_MID), 50, C_MAX - C_MID, color="#F1C40F", alpha=0.05)) # Bright/Vivid
+    ax.add_patch(plt.Rectangle((0, 0), 50, C_MID, color="#2C3E50", alpha=0.05))   # Dark/Muted
+    ax.add_patch(plt.Rectangle((50, 0), 50, C_MID, color="#ECF0F1", alpha=0.05))  # Bright/Muted
+
     ax.scatter(scenes_df["avg_L"], scenes_df["avg_C"], alpha=0.6, color="#2C3E50", edgecolors='white', linewidth=0.5)
-    
-    ax.axhline(50, color='black', alpha=0.2, linestyle='--')
+
+    ax.axhline(C_MID, color='black', alpha=0.2, linestyle='--')
     ax.axvline(50, color='black', alpha=0.2, linestyle='--')
-    
-    ax.text(2, 97, "Low-Key / Vivid", alpha=0.6, fontweight='bold', va='top')
-    ax.text(98, 97, "High-Key / Vivid", alpha=0.6, fontweight='bold', ha='right', va='top')
+
+    ax.text(2, C_MAX - 2, "Low-Key / Vivid", alpha=0.6, fontweight='bold', va='top')
+    ax.text(98, C_MAX - 2, "High-Key / Vivid", alpha=0.6, fontweight='bold', ha='right', va='top')
     ax.text(2, 2, "Low-Key / Muted", alpha=0.6, fontweight='bold', va='bottom')
     ax.text(98, 2, "High-Key / Muted", alpha=0.6, fontweight='bold', ha='right', va='bottom')
-    
-    ax.set_xlim(0, 100); ax.set_ylim(0, 100)
+
+    ax.set_xlim(0, 100); ax.set_ylim(0, C_MAX)
     ax.set_xlabel("Average Luminance ($L^*$ CIE)", fontsize=11)
     ax.set_ylabel("Average Chroma ($C^*$ CIE)", fontsize=11)
     ax.set_title(title, pad=20)
@@ -357,21 +369,106 @@ def calculate_cohens_d(x, y):
     dof = nx + ny - 2
     return (np.mean(x) - np.mean(y)) / np.sqrt(((nx-1)*np.std(x, ddof=1)**2 + (ny-1)*np.std(y, ddof=1)**2) / dof)
 
-def generate_narrative_analysis(df, group_col, metric_cols, output_path):
-    groups = df[group_col].unique()
+def calculate_hedges_g(x, y):
+    """Cohen's d with the small-sample bias correction (Hedges & Olkin 1985)."""
+    d = calculate_cohens_d(x, y)
+    dof = len(x) + len(y) - 2
+    if dof <= 1:
+        return d
+    return d * (1.0 - 3.0 / (4.0 * dof - 1.0))
+
+def compute_group_results(df, group_col, metric_cols, title_col="video_name"):
+    """
+    Per-title comparison for every metric, with Holm correction applied across
+    the whole metric family. Returns (results_dict, g1, g2) or (None, ..) when
+    the design cannot support a two-group comparison.
+    """
+    groups = list(df[group_col].dropna().unique())
+    if len(groups) != 2 or title_col not in df.columns:
+        return None, None, None
+    g1, g2 = groups[0], groups[1]
+
+    results = {}
+    for metric in metric_cols:
+        if metric not in df.columns:
+            continue
+        agg = (df.dropna(subset=[metric])
+                 .groupby([group_col, title_col])[metric].mean().reset_index())
+        d1 = agg[agg[group_col] == g1][metric].values
+        d2 = agg[agg[group_col] == g2][metric].values
+        results[metric] = compare_groups(d1, d2)
+
+    testable = [m for m in results if results[m]["sufficient"]]
+    if testable:
+        adj = holm_bonferroni([results[m]["p_raw"] for m in testable])
+        for m, a in zip(testable, adj):
+            results[m].update(a)
+    return results, g1, g2
+
+
+def generate_narrative_analysis(df, group_col, metric_cols, output_path,
+                                title_col="video_name"):
+    """
+    Two-level statistical report:
+
+    1. SCENE LEVEL (descriptive only). Scenes within one title share art
+       direction and are NOT independent observations; using them as such
+       (pseudo-replication) makes p-values wildly overconfident, so no
+       inferential test is run at this level.
+    2. TITLE LEVEL (inferential). Each title is collapsed to its mean, giving
+       independent observations. Shapiro-Wilk decides between Welch's t-test
+       and Mann-Whitney U; effect size is Hedges' g with a bootstrap CI, and
+       p-values are Holm-corrected across the metric family.
+    """
+    results, g1, g2 = compute_group_results(df, group_col, metric_cols, title_col)
+
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("CHROMANATOR NARRATIVE ANALYSIS\n==============================\n")
+        f.write("Unit of analysis: scene (descriptive), title (inferential).\n")
+        f.write("Scenes within a title are correlated, so significance tests\n")
+        f.write("are computed on per-title means only.\n\n")
+
+        if results:
+            n1 = max((r["n_x"] for r in results.values()), default=0)
+            n2 = max((r["n_y"] for r in results.values()), default=0)
+            f.write(power_note(n1, n2) + "\n")
+            n_test = sum(1 for r in results.values() if r["sufficient"])
+            if n_test:
+                f.write(f"Multiplicity: {n_test} metrics tested; p-values Holm-adjusted.\n")
+            f.write("\n")
+
         for metric in metric_cols:
+            if metric not in df.columns:
+                continue
             f.write(f"ANALYSIS METRIC: {metric}\n" + "-"*30 + "\n")
-            stats_df = df.groupby(group_col)[metric].describe().round(2)
-            f.write(stats_df.to_string() + "\n\n")
-            if len(groups) == 2:
-                g1, g2 = groups[0], groups[1]
-                d1, d2 = df[df[group_col]==g1][metric].dropna(), df[df[group_col]==g2][metric].dropna()
-                s1, s2 = stats.shapiro(d1[:5000]), stats.shapiro(d2[:5000])
-                is_normal = (s1.pvalue > 0.05 and s2.pvalue > 0.05)
-                stat, p_val = stats.ttest_ind(d1, d2, equal_var=False) if is_normal else stats.mannwhitneyu(d1, d2)
-                f.write(f"RESULTS ({g1} vs {g2}):\nP-Value: {p_val:.5f} {'(*SIGNIFICANT*)' if p_val < 0.05 else ''}\nEffect Size (d): {calculate_cohens_d(d1, d2):.2f}\n\n")
+            f.write("[Scene-level descriptives]\n")
+            f.write(df.groupby(group_col)[metric].describe().round(2).to_string() + "\n\n")
+
+            if not results or metric not in results:
+                f.write("(Cannot aggregate per title — skipping inferential test "
+                        "to avoid pseudo-replication.)\n\n")
+                continue
+
+            r = results[metric]
+            f.write(f"[Title-level test] n({g1})={r['n_x']} titles, n({g2})={r['n_y']} titles\n")
+            if not r["sufficient"]:
+                f.write(r["note"] + "\n")
+                if np.isfinite(r["g"]):
+                    f.write(f"Effect size (Hedges' g, descriptive): {r['g']:.2f} "
+                            f"({interpret_g(r['g'])})\n")
+                f.write("\n")
+                continue
+
+            lo, hi = r["g_ci"]
+            f.write(f"Test used: {r['test']} "
+                    f"(Shapiro p: {r['shapiro_x']:.3f} / {r['shapiro_y']:.3f})\n")
+            f.write(f"Statistic: {r['statistic']:.3f}   p_raw = {r['p_raw']:.5f}   "
+                    f"p_Holm = {r['p_adjusted']:.5f} "
+                    f"{'(significant)' if r['reject'] else '(n.s.)'}\n")
+            f.write(f"Effect Size (Hedges' g): {r['g']:.2f} [95% CI {lo:.2f}, {hi:.2f}] "
+                    f"({interpret_g(r['g'])})\n")
+            f.write(f"Group means: {g1}={r['mean_x']:.2f}, {g2}={r['mean_y']:.2f}\n")
+            f.write("APA: " + apa_sentence(metric, str(g1), str(g2), r) + "\n\n")
 
 def visualize_thesis_data(csv_path, output_dir, folder_a=None, folder_b=None):
     if not os.path.exists(output_dir): os.makedirs(output_dir)
@@ -382,20 +479,88 @@ def visualize_thesis_data(csv_path, output_dir, folder_a=None, folder_b=None):
     elif csv_path: df = pd.read_csv(csv_path)
     
     if df.empty: return
-    df['medium'] = df['medium'] if 'medium' in df.columns else df['video_name'].apply(lambda x: 'Game' if 'game' in str(x).lower() else 'Movie')
-    
-    numeric_cols = ["avg_L", "avg_C", "chromatic_diversity", "saliency_mean", "saliency_guidance_delta"]
-    
-    # Simple versions for legacy
+    # Robust title column (needed for per-title inferential stats)
+    title_col = next((c for c in ("video_name", "video", "image") if c in df.columns), None)
+    if 'medium' not in df.columns:
+        src = df[title_col] if title_col else pd.Series([""] * len(df))
+        df['medium'] = src.apply(lambda x: 'Game' if 'game' in str(x).lower() else 'Movie')
+
+    # Exclude flagged near-black scenes: a fade to black is not art direction,
+    # and averaging it into a title drags its lightness toward zero.
+    if 'low_signal' in df.columns:
+        flagged = df['low_signal'].fillna(False).astype(bool)
+        if flagged.any():
+            print(f"Excluding {int(flagged.sum())} near-black/low-signal scene(s) "
+                  f"from analysis ({100.0*flagged.mean():.1f}% of scenes).")
+            df = df[~flagged]
+        if df.empty:
+            print("All scenes were flagged as low-signal — nothing to analyze.")
+            return
+
+    # Drop rows whose grouping is undeclared (corpus.csv is the source of truth);
+    # analyzing them as a phantom group would corrupt the comparison.
+    df['medium'] = df['medium'].fillna('Unknown').astype(str).str.strip()
+    unknown = df[df['medium'].isin(['', 'Unknown', 'nan'])]
+    if not unknown.empty:
+        n_titles = unknown[title_col].nunique() if title_col else len(unknown)
+        print(f"WARNING: {n_titles} title(s) have no declared 'medium' and are "
+              f"excluded from the comparison. Fix with: python tools/corpus.py init")
+        df = df[~df['medium'].isin(['', 'Unknown', 'nan'])]
+    if df.empty:
+        print("No rows with a declared medium — nothing to compare.")
+        return
+
+    numeric_cols = ["avg_L", "avg_C", "chromatic_diversity", "chroma_entropy",
+                    "saliency_mean", "saliency_guidance_delta",
+                    # Temporal / pacing (how colour MOVES, not just what it is)
+                    "mean_delta_e", "mean_color_velocity", "scenes_per_minute",
+                    "cv_scene_duration", "luminance_autocorr", "chroma_autocorr",
+                    # Scene stability (only meaningful when frames_per_scene > 1)
+                    "avg_L_sd_within", "avg_C_sd_within"]
+    numeric_cols = [c for c in numeric_cols if c in df.columns]
+
     fig, ax = plt.subplots(); sns.violinplot(data=df, x="medium", y="avg_L", palette=CINEMATIC_PALETTE, ax=ax)
+    ax.set_title("Scene-level Luminance by Medium (descriptive)")
     save_figure(fig, os.path.join(output_dir, "Compare_1_Luminance"))
-    
+
     fig, ax = plt.subplots(); sns.kdeplot(data=df, x="avg_C", hue="medium", fill=True, palette=CINEMATIC_PALETTE, ax=ax)
+    ax.set_title("Scene-level Chroma by Medium (descriptive)")
     save_figure(fig, os.path.join(output_dir, "Compare_2_Chroma"))
-    
-    generate_narrative_analysis(df, "medium", numeric_cols, os.path.join(output_dir, "narrative_analysis.txt"))
+
+    # Title-level means chart (the unit actually used for inference)
+    if title_col:
+        agg = df.groupby(['medium', title_col])[["avg_L", "avg_C"]].mean().reset_index()
+        fig, ax = plt.subplots()
+        sns.stripplot(data=agg, x="medium", y="avg_L", palette=CINEMATIC_PALETTE,
+                      size=9, jitter=0.15, ax=ax)
+        sns.pointplot(data=agg, x="medium", y="avg_L", errorbar=("ci", 95),
+                      color="#333333", join=False, markers="D", ax=ax)
+        ax.set_title("Per-Title Mean Luminance (unit of inference, 95% CI)")
+        save_figure(fig, os.path.join(output_dir, "Compare_3_TitleMeans_L"))
+
+    generate_narrative_analysis(df, "medium", numeric_cols,
+                                os.path.join(output_dir, "narrative_analysis.txt"),
+                                title_col=title_col or "video_name")
+
+    # Publication artifacts: LaTeX/Markdown tables, drafted Results prose,
+    # effect-size forest plot, per-title small multiples, figure manifest.
+    try:
+        from tools.article_outputs import generate_article_outputs
+        results, g1, g2 = compute_group_results(df, "medium", numeric_cols,
+                                                title_col or "video_name")
+        if results:
+            made = generate_article_outputs(df, results, g1, g2, output_dir,
+                                            group_col="medium",
+                                            title_col=title_col or "video_name")
+            print(f"Publication outputs written to {output_dir}: "
+                  f"results_table.tex/.md/.csv, results_draft.md, "
+                  f"Effect_Size_Forest, Title_Small_Multiples, figures.csv")
+    except Exception as e:
+        print(f"WARNING: could not generate publication outputs: {e}")
 
 if __name__ == "__main__":
+    from core.utils import enable_utf8_console
+    enable_utf8_console()
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", "-i")
     parser.add_argument("--folder_a", "-A")

@@ -136,11 +136,10 @@ def _rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
     arr = rgb.astype(np.float32)
     if arr.max() > 1.5:
         arr = arr / 255.0
-    lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
-    # OpenCV Lab uses L*[0..100], a*, b* shifted by 128; re-center a*, b*
-    lab[..., 1] -= 128.0
-    lab[..., 2] -= 128.0
-    return lab
+    # Float-path cvtColor already returns true CIE Lab (L* 0..100, a*/b*
+    # centered at 0). The +128 offset applies only to uint8 input, so
+    # subtracting it here shifted every colour by -128 and inflated chroma.
+    return cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
 
 
 def _masked_flat_lab(lab: np.ndarray, mask: np.ndarray) -> np.ndarray:

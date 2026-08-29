@@ -60,41 +60,67 @@ def lab_to_rgb(lab: np.ndarray) -> np.ndarray:
 
 # ==============================================================================
 # ΔE (CIEDE2000) and palette matching
+#
+# NOTE ON LAB CONVENTIONS (important):
+#   All Lab values in this module come from cv2.cvtColor on *float32* input,
+#   which yields TRUE CIE Lab: L* in [0,100], a*/b* centered at 0.
+#   (The +128 / L*255/100 offsets only apply to OpenCV's *uint8* path,
+#   which this module never uses.)
 # ==============================================================================
+try:
+    from skimage.color import deltaE_ciede2000 as _sk_deltaE2000
+except Exception:
+    _sk_deltaE2000 = None
+
 def _delta_e_ciede2000(lab1: np.ndarray, lab2: np.ndarray) -> np.ndarray:
     """
-    Vectorized ΔE2000 between lab1 [N,3] and lab2 [M,3] -> [N,M].
+    ΔE2000 between lab1 [N,3] and lab2 [M,3] -> [N,M].
+    Inputs are true CIE Lab (a*/b* centered at 0).
+    Uses scikit-image's validated implementation when available, with a
+    correct vectorized fallback otherwise.
     """
-    L1, a1, b1 = lab1[..., 0], lab1[..., 1], lab1[..., 2]
-    L2, a2, b2 = lab2[..., 0], lab2[..., 1], lab2[..., 2]
+    lab1 = np.asarray(lab1, dtype=np.float64)
+    lab2 = np.asarray(lab2, dtype=np.float64)
+    if _sk_deltaE2000 is not None:
+        d = _sk_deltaE2000(lab1[:, None, :], lab2[None, :, :])
+        return d.astype(np.float32)
+
+    # Fallback: standard CIEDE2000 (Sharma et al. 2005), fully pairwise.
+    L1, a1, b1 = lab1[:, 0][:, None], lab1[:, 1][:, None], lab1[:, 2][:, None]
+    L2, a2, b2 = lab2[:, 0][None, :], lab2[:, 1][None, :], lab2[:, 2][None, :]
 
     C1 = np.sqrt(a1*a1 + b1*b1)
     C2 = np.sqrt(a2*a2 + b2*b2)
-    Cm = (C1[..., None] + C2[None, ...]) * 0.5
+    Cm = (C1 + C2) * 0.5
 
-    G = 0.5 * (1 - np.sqrt((Cm**7) / (Cm**7 + (25**7) + 1e-12)))
-    a1p = a1 * (1 + G.mean(axis=-1, keepdims=False))
-    a2p = a2 * (1 + G.mean(axis=-1, keepdims=False))
+    G = 0.5 * (1 - np.sqrt((Cm**7) / (Cm**7 + 25.0**7 + 1e-30)))
+    a1p = a1 * (1 + G)
+    a2p = a2 * (1 + G)
 
     C1p = np.sqrt(a1p*a1p + b1*b1)
     C2p = np.sqrt(a2p*a2p + b2*b2)
 
-    h1p = np.degrees(np.arctan2(b1, a1p)) % 360
-    h2p = np.degrees(np.arctan2(b2, a2p)) % 360
+    h1p = np.degrees(np.arctan2(np.broadcast_to(b1, a1p.shape), a1p)) % 360
+    h2p = np.degrees(np.arctan2(np.broadcast_to(b2, a2p.shape), a2p)) % 360
 
-    dLp = (L2[None, ...] - L1[..., None])
-    dCp = (C2p[None, ...] - C1p[..., None])
+    dLp = L2 - L1
+    dCp = C2p - C1p
 
-    dh = h2p[None, ...] - h1p[..., None]
+    dh = h2p - h1p
     dh = np.where(dh > 180, dh - 360, dh)
     dh = np.where(dh < -180, dh + 360, dh)
-    dHp = 2 * np.sqrt(C1p[..., None] * C2p[None, ...]) * np.sin(np.radians(dh/2))
+    dh = np.where((C1p * C2p) == 0, 0.0, dh)
+    dHp = 2 * np.sqrt(C1p * C2p) * np.sin(np.radians(dh / 2))
 
-    Lpm = (L1[..., None] + L2[None, ...]) / 2
-    Cpm = (C1p[..., None] + C2p[None, ...]) / 2
+    Lpm = (L1 + L2) / 2
+    Cpm = (C1p + C2p) / 2
 
-    hp_sum = h1p[..., None] + h2p[None, ...]
-    hpm = np.where(np.abs(h1p[..., None] - h2p[None, ...]) > 180, (hp_sum + 360) / 2, hp_sum / 2) % 360
+    hp_sum = h1p + h2p
+    hd = np.abs(h1p - h2p)
+    hpm = np.where(hd > 180,
+                   np.where(hp_sum < 360, (hp_sum + 360) / 2, (hp_sum - 360) / 2),
+                   hp_sum / 2)
+    hpm = np.where((C1p * C2p) == 0, hp_sum, hpm)
 
     T = (1
          - 0.17*np.cos(np.radians(hpm - 30))
@@ -106,24 +132,17 @@ def _delta_e_ciede2000(lab1: np.ndarray, lab2: np.ndarray) -> np.ndarray:
     Sc = 1 + 0.045*Cpm
     Sh = 1 + 0.015*Cpm*T
 
-    Rt = -2*np.sqrt((Cpm**7) / (Cpm**7 + (25**7) + 1e-12)) * np.sin(np.radians(60*np.exp(-(((hpm - 275)/25)**2))))
+    Rt = -2*np.sqrt((Cpm**7) / (Cpm**7 + 25.0**7 + 1e-30)) * np.sin(np.radians(60*np.exp(-(((hpm - 275)/25)**2))))
 
     dE = np.sqrt((dLp/Sl)**2 + (dCp/Sc)**2 + (dHp/Sh)**2 + Rt*(dCp/Sc)*(dHp/Sh))
     return dE.astype(np.float32)
 
 def nearest_palette_index(target_lab: np.ndarray, centers_lab: np.ndarray) -> int:
     """Return index in centers_lab[K,3] with minimum ΔE2000 to target_lab[3].
-    Inputs are OpenCV-Lab (L*[0..100], a*,b* in [0..255] with +128)."""
-    # shape-safe slice for a single color
+    Inputs are float-path OpenCV Lab = true CIE Lab (L* 0..100, a*/b* centered at 0),
+    i.e. exactly what rgb_to_lab() in this module returns."""
     t = target_lab.reshape(1, 3) if target_lab.ndim == 1 else target_lab[:1, :]
-
-    # OpenCV-Lab -> true CIE Lab (re-center a*, b*)
-    t_cie = t.astype(np.float32).copy()
-    c_cie = centers_lab.astype(np.float32).copy()
-    t_cie[..., 1] -= 128.0;  t_cie[..., 2] -= 128.0
-    c_cie[..., 1] -= 128.0;  c_cie[..., 2] -= 128.0
-
-    d = _delta_e_ciede2000(t_cie, c_cie)
+    d = _delta_e_ciede2000(t.astype(np.float32), centers_lab.astype(np.float32))
     return int(np.argmin(d[0]))
 
 # ==============================================================================
@@ -426,6 +445,7 @@ def analyze_frame_metrics(rgb: np.ndarray,
     if not np.any(m):
         return dict(
             avg_L=np.nan, avg_C=np.nan,
+            avg_a=np.nan, avg_b=np.nan,
             roi_effective_percent=0.0,
             roi_fraction=0.0,
             chromatic_diversity=0,
@@ -463,13 +483,15 @@ def analyze_frame_metrics(rgb: np.ndarray,
     roi_rgb = rgb[m].astype(np.uint8)
 
     # --- Lab stats
+    # Float-path cv2 Lab is true CIE Lab: L* in [0,100], a*/b* already centered
+    # at 0 (the +128 offset applies only to uint8 inputs, never used here).
     roi_rgbf = roi_rgb.astype(np.float32) / 255.0
     resh, restore = _reshape_for_cvt(roi_rgbf)
     roi_lab_full = cv2.cvtColor(resh, cv2.COLOR_RGB2LAB).astype(np.float32)
     roi_lab = _restore_from_cvt(roi_lab_full, restore)  # Nx3
     L = roi_lab[:, 0]
-    a = roi_lab[:, 1] - 128.0
-    b = roi_lab[:, 2] - 128.0
+    a = roi_lab[:, 1]
+    b = roi_lab[:, 2]
     C = np.sqrt(a*a + b*b)
 
     avg_L = float((L * w_norm).sum())
@@ -487,13 +509,13 @@ def analyze_frame_metrics(rgb: np.ndarray,
     guidance_delta = float(np.linalg.norm(mean_lab_weighted - mean_lab_flat))
 
     # Hue histogram (36 bins over 0..360)
+    # Float-path cv2 HSV already returns H in degrees [0,360)
+    # (the /2 compression to [0,180] applies only to uint8 inputs).
     hsv = cv2.cvtColor(resh, cv2.COLOR_RGB2HSV).astype(np.float32)
     hsv = _restore_from_cvt(hsv, restore)  # Nx3
-    Hdeg = (hsv[:, 0] * 2.0)
-    bins = np.linspace(0.0, 360.0, 37, dtype=np.float32)
+    Hdeg = hsv[:, 0] % 360.0
     hist = np.zeros(36, dtype=np.float32)
-    idx = np.searchsorted(bins, Hdeg, side="right") - 1
-    idx = np.clip(idx, 0, 35)
+    idx = np.clip((Hdeg / 10.0).astype(np.int32), 0, 35)
     np.add.at(hist, idx, w_norm.astype(np.float32))
 
     # Weighted chromatic diversity via k-means over Lab
@@ -502,22 +524,23 @@ def analyze_frame_metrics(rgb: np.ndarray,
     centers_lab, props, _labels = _fit_weighted_kmeans_lab(roi_lab, w_norm, k=k, random_state=42)
     chromatic_diversity = int((props >= float(min_cluster_fraction)).sum())
 
-    # Weighted chroma entropy on 2D (a,b) grid
+    # Weighted chroma entropy on 2D (a,b) grid — vectorized
     grid = 32
-    a_bins = np.linspace(-128, 128, grid+1, dtype=np.float32)
-    b_bins = np.linspace(-128, 128, grid+1, dtype=np.float32)
-    ai = np.clip(np.searchsorted(a_bins, a, side="right") - 1, 0, grid-1)
-    bi = np.clip(np.searchsorted(b_bins, b, side="right") - 1, 0, grid-1)
-    hist2d = np.zeros((grid, grid), dtype=np.float64)
-    for t in range(ai.shape[0]):
-        hist2d[ai[t], bi[t]] += float(w_norm[t])
-    p = hist2d.ravel()
-    p = p[p > 0]
-    chroma_entropy = float(-(p * np.log(p + 1e-12)).sum())
+    cell = 256.0 / grid  # a,b span [-128,128]
+    ai = np.clip(((a + 128.0) / cell).astype(np.int32), 0, grid - 1)
+    bi = np.clip(((b + 128.0) / cell).astype(np.int32), 0, grid - 1)
+    hist2d = np.zeros(grid * grid, dtype=np.float64)
+    np.add.at(hist2d, ai * grid + bi, w_norm.astype(np.float64))
+    p = hist2d[hist2d > 0]
+    chroma_entropy = float(-(p * np.log(p)).sum())
 
     return dict(
         avg_L=avg_L,
         avg_C=avg_C,
+        # Weighted mean a*/b* — needed for perceptual (ΔE2000) comparison
+        # between scenes, i.e. the temporal colour-velocity metrics.
+        avg_a=float((a * w_norm).sum()),
+        avg_b=float((b * w_norm).sum()),
         roi_effective_percent=float(100.0 * area),
         roi_fraction=float(area),
         chromatic_diversity=int(chromatic_diversity),

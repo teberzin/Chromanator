@@ -1,5 +1,13 @@
+# Must precede any OpenCV import: FFmpeg reads its log level once, at load.
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))) if _os.path.basename(_os.path.dirname(_os.path.abspath(__file__))) == 'tools' else _os.path.dirname(_os.path.abspath(__file__)))
+import core._bootstrap  # noqa: F401  (sets OPENCV_FFMPEG_LOGLEVEL)
+
 import os
 import sys
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -7,6 +15,10 @@ import seaborn as sns
 import argparse
 from scipy import stats
 import matplotlib.colors as mcolors
+
+from core.stats_utils import (
+    compare_groups, holm_bonferroni, interpret_g, power_note, apa_sentence
+)
 
 # --- AESTHETIC & TYPOGRAPHIC OVERHAUL ---
 # Custom Comparison Palette (Blue vs Orange/Red for maximum distinct contrast)
@@ -43,8 +55,71 @@ def is_warm(h_deg):
     return (h_deg < 90 or h_deg > 270)
 
 # --- DATA LOADING ---
+def _load_group_folder(folder_path):
+    """
+    Load every analyzed title beneath a GROUP folder (outputs/Games/*/Data/...).
+    Returns (palettes_df, scenes_df) with a video_name column, or (None, None).
+    This is what makes the GUI's 'Select Folder A/B' work for whole datasets
+    rather than only for a single video's output folder.
+    """
+    import glob as _glob
+    scene_paths = (_glob.glob(os.path.join(folder_path, "*", "Data", "scenes.csv")) +
+                   _glob.glob(os.path.join(folder_path, "*", "Data", "tables", "scenes.csv")))
+    if not scene_paths:
+        return None, None
+
+    scenes, pals = [], []
+    for sp in scene_paths:
+        title = os.path.relpath(sp, folder_path).split(os.sep)[0]
+        try:
+            sdf = pd.read_csv(sp, encoding="utf-8-sig")
+            sdf["video_name"] = title
+            scenes.append(sdf)
+        except Exception:
+            continue
+        pp = os.path.join(os.path.dirname(sp), "palettes.csv")
+        if os.path.exists(pp):
+            try:
+                pdf = _read_palette_csv(pp)
+                if pdf is not None:
+                    pdf["video_name"] = title
+                    pals.append(pdf)
+            except Exception:
+                pass
+
+    if not scenes:
+        return None, None
+    scenes_df = pd.concat(scenes, ignore_index=True)
+    pal_df = pd.concat(pals, ignore_index=True) if pals else None
+    return pal_df, scenes_df
+
+
+def _read_palette_csv(pal_path):
+    """Shared palette reader handling the legacy headerless variants."""
+    with open(pal_path, 'r', encoding='utf-8-sig') as f:
+        first_l = f.readline()
+    cols = ["video", "scene", "idx", "R", "G", "B", "L", "a", "b", "weight"]
+    if "pixel_weight" in first_l:
+        return pd.read_csv(pal_path)
+    header_row = 0 if "weight" in first_l else None
+    temp_df = pd.read_csv(pal_path, header=header_row)
+    if temp_df.shape[1] == 10:
+        temp_df.columns = cols
+    elif temp_df.shape[1] == 11:
+        temp_df.columns = cols + ["pixel_weight"]
+    return temp_df
+
+
 def load_chromanator_data(folder_path):
     """Robustly loads palettes and scenes from a Chromanator output folder."""
+    # A group folder (many titles) is aggregated so comparisons can be
+    # title-level; a single video folder falls through to the logic below.
+    if not os.path.exists(os.path.join(folder_path, "Data", "scenes.csv")) and \
+       not os.path.exists(os.path.join(folder_path, "Data", "tables", "scenes.csv")):
+        g_pal, g_scenes = _load_group_folder(folder_path)
+        if g_scenes is not None:
+            return g_pal, g_scenes
+
     base = folder_path
     if not base.endswith("Data") and not "tables" in base:
         base = os.path.join(base, "Data")
@@ -296,76 +371,109 @@ def compare_temporal(scenes_a, scenes_b, name_a, name_b, output_dir):
     ax.legend(frameon=False)
     save_figure(fig, os.path.join(output_dir, "Compare_Temporal_Pacing"))
 
-def calculate_cohens_d(x, y):
-    nx, ny = len(x), len(y)
-    dof = nx + ny - 2
-    return (np.mean(x) - np.mean(y)) / np.sqrt(((nx-1)*np.std(x, ddof=1)**2 + (ny-1)*np.std(y, ddof=1)**2) / dof)
+def _title_column(df):
+    for c in ("video_name", "video", "title"):
+        if c in df.columns:
+            return c
+    return None
+
+
+def _title_means(df, metric):
+    """
+    Independent observations for inference.
+    Multi-title dataset -> one mean per title. Single work -> the scene values,
+    which supports claims about THAT WORK only (flagged in the report).
+    """
+    tcol = _title_column(df)
+    if tcol is not None and df[tcol].nunique() > 1:
+        return df.dropna(subset=[metric]).groupby(tcol)[metric].mean().values, True
+    return df[metric].dropna().values, False
+
 
 def generate_statistical_report(scenes_a, scenes_b, name_a, name_b, output_dir):
-    """Generates a text report proving significant visual differences."""
-    df_a = scenes_a.copy()
-    df_a["Dataset"] = name_a
-    df_b = scenes_b.copy()
-    df_b["Dataset"] = name_b
+    """
+    Comparative statistics report.
+
+    Unit of inference is the TITLE when a dataset spans several titles. When a
+    dataset is a single work, no cross-media inference is possible and the
+    report says so rather than printing a p-value that would imply one.
+    Several metrics are tested together, so p-values carry a Holm correction.
+    """
+    df_a = scenes_a.copy(); df_a["Dataset"] = name_a
+    df_b = scenes_b.copy(); df_b["Dataset"] = name_b
     combined = pd.concat([df_a, df_b], ignore_index=True)
-    
-    metrics = ["avg_L", "chromatic_diversity"]
-    
+
+    metrics = [m for m in ("avg_L", "avg_C", "chromatic_diversity",
+                           "chroma_entropy", "saliency_guidance_delta")
+               if m in combined.columns]
+
+    # Collect results first so multiplicity correction spans all metrics
+    results = {}
+    for metric in metrics:
+        xa, multi_a = _title_means(df_a, metric)
+        xb, multi_b = _title_means(df_b, metric)
+        r = compare_groups(xa, xb)
+        r["title_level"] = bool(multi_a and multi_b)
+        results[metric] = r
+
+    testable = [m for m in metrics if results[m]["sufficient"]]
+    if testable:
+        adj = holm_bonferroni([results[m]["p_raw"] for m in testable])
+        for m, a in zip(testable, adj):
+            results[m].update(a)
+
     out_path = os.path.join(output_dir, "Statistical_Narrative_Report.txt")
     with open(out_path, "w", encoding="utf-8") as f:
-        f.write("CHROMATIC COMPARED NARRATIVE ANALYSIS\n")
-        f.write("=====================================\n")
-        f.write(f"Comparing Dataset A: [{name_a}] VS Dataset B: [{name_b}]\n\n")
-        
+        f.write("CHROMANATOR COMPARATIVE ANALYSIS\n")
+        f.write("================================\n")
+        f.write(f"Dataset A: [{name_a}]   vs   Dataset B: [{name_b}]\n\n")
+
+        any_title_level = any(r.get("title_level") for r in results.values())
+        if not any_title_level:
+            f.write("SCOPE WARNING\n-------------\n")
+            f.write("At least one dataset is a SINGLE work, so scenes are the only\n")
+            f.write("available observations. Scenes within a work share art direction\n")
+            f.write("and are temporally autocorrelated, so any p-value below describes\n")
+            f.write("these two specific works and CANNOT be generalized to media types\n")
+            f.write("(e.g. 'games are brighter than films'). For that claim, analyze\n")
+            f.write("multiple titles per group and use tools/visualize_thesis.py.\n\n")
+        else:
+            f.write("Unit of inference: title (per-title means). Scene-level figures\n")
+            f.write("below are descriptive only.\n\n")
+
+        n_x = max((r["n_x"] for r in results.values()), default=0)
+        n_y = max((r["n_y"] for r in results.values()), default=0)
+        f.write(power_note(n_x, n_y,
+                           unit="titles" if any_title_level else "scenes within one work") + "\n")
+        if testable:
+            f.write(f"Multiplicity: {len(testable)} metrics tested; "
+                    f"p-values Holm-adjusted.\n")
+        f.write("\n")
+
         for metric in metrics:
-            if metric not in combined.columns: continue
-            
+            r = results[metric]
             f.write(f"--- METRIC: {metric.upper()} ---\n")
-            stats_df = combined.groupby("Dataset")[metric].describe().round(2)
-            f.write(stats_df.to_string() + "\n\n")
-            
-            d1 = df_a[metric].dropna()
-            d2 = df_b[metric].dropna()
-            
-            # Subsample for Shapiro-Wilk if too large (it maxes at 5000 accurately)
-            s1 = stats.shapiro(d1[:5000]) if len(d1) > 3 else type('obj', (object,), {'pvalue': 1.0})()
-            s2 = stats.shapiro(d2[:5000]) if len(d2) > 3 else type('obj', (object,), {'pvalue': 1.0})()
-            
-            is_normal = (s1.pvalue > 0.05 and s2.pvalue > 0.05)
-            
-            if is_normal:
-                stat, p_val = stats.ttest_ind(d1, d2, equal_var=False)
-                test_name = "Welch's T-Test"
+            f.write(combined.groupby("Dataset")[metric].describe().round(2).to_string() + "\n\n")
+
+            if not r["sufficient"]:
+                f.write(f"{r['note']}\n")
+                if np.isfinite(r["g"]):
+                    f.write(f"Effect size (Hedges' g, descriptive): {r['g']:.2f} "
+                            f"({interpret_g(r['g'])})\n")
             else:
-                stat, p_val = stats.mannwhitneyu(d1, d2)
-                test_name = "Mann-Whitney U Test"
-                
-            cohens_d = calculate_cohens_d(d1, d2)
-            
-            f.write(f"RESULTS ({name_a} vs {name_b}):\n")
-            f.write(f"Test Used: {test_name} (Normality assumes p>0.05)\n")
-            f.write(f"P-Value: {p_val:.5e} {'(*STATISTICALLY SIGNIFICANT DIFFERENCE*)' if p_val < 0.05 else '(No Significant Difference)'}\n")
-            f.write(f"Effect Size (Cohen's d): {cohens_d:.3f}\n")
-            
-            # Narrative string builder
-            narrative = ""
-            if abs(cohens_d) > 0.8: mag = "a massive, highly noticeable difference"
-            elif abs(cohens_d) > 0.5: mag = "a medium, distinct difference"
-            elif abs(cohens_d) > 0.2: mag = "a small but statistically measurable difference"
-            else: mag = "an essentially negligible difference"
-                
-            if p_val < 0.05:
-                if metric == "avg_L":
-                    direction = name_a if np.mean(d1) > np.mean(d2) else name_b
-                    narrative = f"Conclusion: {direction} is significantly physically brighter on average, exhibiting {mag}."
-                elif metric == "chromatic_diversity":
-                    direction = name_a if np.mean(d1) > np.mean(d2) else name_b
-                    narrative = f"Conclusion: {direction} has significantly more chaotic/varied colors per scene, exhibiting {mag}."
-            else:
-                narrative = f"Conclusion: There is no meaningful statistical difference in {metric} between the two."
-                
-            f.write(f"{narrative}\n")
-            f.write("-" * 50 + "\n\n")
+                f.write(f"Test: {r['test']}  (Shapiro p: {r['shapiro_x']:.3f} / "
+                        f"{r['shapiro_y']:.3f})\n")
+                f.write(f"Statistic: {r['statistic']:.3f}   "
+                        f"p_raw = {r['p_raw']:.5f}   "
+                        f"p_Holm = {r['p_adjusted']:.5f} "
+                        f"{'(significant)' if r['reject'] else '(n.s.)'}\n")
+                lo, hi = r["g_ci"]
+                f.write(f"Hedges' g = {r['g']:.2f} [95% CI {lo:.2f}, {hi:.2f}] "
+                        f"({interpret_g(r['g'])})\n")
+                f.write("\nAPA: " + apa_sentence(metric, name_a, name_b, r) + "\n")
+            f.write("-" * 60 + "\n\n")
+
+    return out_path
 
 
 # --- MAIN ORCHESTRATOR ---
@@ -427,6 +535,8 @@ def generate_comparison(folder_a, folder_b, name_a=None, name_b=None, output_dir
     return output_dir
 
 if __name__ == "__main__":
+    from core.utils import enable_utf8_console
+    enable_utf8_console()
     parser = argparse.ArgumentParser(description="Chromanator Module: Compare two visual workspaces")
     parser.add_argument("--folder_a", "-A", required=True, help="Path to Chromanator output folder A")
     parser.add_argument("--folder_b", "-B", required=True, help="Path to Chromanator output folder B")
