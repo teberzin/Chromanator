@@ -80,7 +80,7 @@ is a reliable difference):
   the content-free centre prior on every metric, by a wide margin, and comes
   close to the human inter-observer ceiling on AUC.
 - **It measures the colours people looked at.** Its weighted mean colour lies
-  ΔE00 4.6 from the gaze-weighted colour, against 11.6 for unweighted
+  ΔE00 4.6 from the gaze-weighted colour, against 11.5 for unweighted
   averaging, about 2.5 times closer. Its hue distribution is less than half
   as far from the gaze-weighted one.
 - **U²Net, the default before 1.0, did not beat the centre prior.** It is a

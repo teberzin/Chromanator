@@ -130,7 +130,7 @@ QPushButton[variant="stop"] {{
 }}
 QPushButton[variant="stop"]:disabled {{ color: {text3}; border-color: {line_soft}; background: {bg}; }}
 QPushButton[variant="warning"] {{ color: {warn}; border: 1px solid {warn}; border-right: 2px solid {warn}; border-bottom: 2px solid {warn}; }}
-QToolButton::menu-indicator {{ image: none; width: 0; }}
+QToolButton::menu-indicator {{ image: none; width: 0px; height: 0px; }}
 
 QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QTextEdit, QPlainTextEdit {{
     background: {field}; color: {text}; border: 1px solid {line}; border-radius: 0;

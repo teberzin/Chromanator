@@ -22,7 +22,7 @@ before it is pooled with 1.0 data.
   (none used in UNISAL's training), UNISAL reaches AUC-Judd 0.894 and CC 0.665
   against 0.816 and 0.412 for the centre prior (U²Net: 0.751 and 0.292), and
   its weighted mean colour lies ΔE00 4.6 from the gaze-weighted colour,
-  against 8.7 for the centre prior and 11.6 without weighting. Full results:
+  against 8.7 for the centre prior and 11.5 without weighting. Full results:
   `docs/validation.md`.
 - **Weight modulators are off by default.** Centre, contrast and chroma
   modulators did not improve agreement with human gaze on held-out images,

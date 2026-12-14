@@ -40,6 +40,11 @@ from chromanator.gui.workers import (
 ICON_PATH = str(asset("chromanator.ico"))
 
 
+def _hide_menu_arrow(button):
+    """Menu buttons carry a ▾ in their label; hide the arrow Qt draws over the text."""
+    button.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
+
+
 
 
 class MainWindow(QMainWindow):
@@ -1169,7 +1174,8 @@ class MainWindow(QMainWindow):
         if row is not None:
             lay, idx = row
             self.btn_vid_recent = QToolButton()
-            self.btn_vid_recent.setText("RECENT")
+            self.btn_vid_recent.setText("RECENT ▾")
+            _hide_menu_arrow(self.btn_vid_recent)
             self.btn_vid_recent.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
             self._recent_menu = QMenu(self)
             self._recent_menu.aboutToShow.connect(self._fill_recent_menu)
@@ -1301,7 +1307,8 @@ class MainWindow(QMainWindow):
         bar = self.lbl_top_profile.parentWidget()
         h = bar.layout()
         self.btn_theme = QToolButton()
-        self.btn_theme.setText(f"THEME {self.theme_name.upper()}")
+        self.btn_theme.setText(f"THEME {self.theme_name.upper()} ▾")
+        _hide_menu_arrow(self.btn_theme)
         self.btn_theme.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         m = QMenu(self)
         for name in THEMES:
@@ -1383,7 +1390,7 @@ class MainWindow(QMainWindow):
         self.theme_name = name
         set_current(name)
         apply_theme(QApplication.instance(), name)
-        self.btn_theme.setText(f"THEME {name.upper()}")
+        self.btn_theme.setText(f"THEME {name.upper()} ▾")
         # re-render hover text in the new colours
         for attr, (title, body, extra) in self.TIPS.items():
             w = getattr(self, attr, None)

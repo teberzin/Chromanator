@@ -18,7 +18,8 @@ data (see [validation.md](validation.md)).
 
 ### 2.1 Installation
 ```bash
-pip install "chromanator[gui]"      # or, from a clone:  pip install -e ".[gui]"
+pip install "chromanator[gui] @ git+https://github.com/teberzin/Chromanator.git@v1.0.0"
+                                    # or, from a clone:  pip install -e ".[gui]"
 chromanator weights download        # attention models: UNISAL 15 MB, U2Net 176 MB
 ```
 Python 3.10 or newer. Without downloaded weights, analyses fall back to the
@@ -39,7 +40,7 @@ encoding (range, transfer, primaries) and flags HDR footage.
 
 ### 3.1 Attention-weighted colour analysis
 - **What it does:** An eye-fixation model (UNISAL, trained on human gaze over images and video) predicts, for every sampled frame, where viewers look. Colour statistics are weighted by that map.
-- **Why it matters:** In a game, the interface or a grey floor might fill half the screen while the player looks at a red enemy. Weighting by predicted gaze measures the enemy, not the floor. On eye-tracking data its weighted mean colour lies about 2.5 times closer to the colour people actually looked at than an unweighted average does (ΔE00 4.6 vs 11.6; see [validation.md](validation.md)).
+- **Why it matters:** In a game, the interface or a grey floor might fill half the screen while the player looks at a red enemy. Weighting by predicted gaze measures the enemy, not the floor. On eye-tracking data its weighted mean colour lies about 2.5 times closer to the colour people actually looked at than an unweighted average does (ΔE00 4.6 vs 11.5; see [validation.md](validation.md)).
 - **Other attention models:** `u2net` (salient-object segmentation), `spectral_residual` and `fine_grained` (model-free) can be selected in the Custom preset, for robustness checks.
 - **Metrics:**
     - **Luminance (avg_L):** Perceived brightness (weighted).
@@ -353,7 +354,8 @@ If a group difference holds under `uniform` as well as `unisal`, it does not
 depend on the attention model at all.
 
 ### 5.6 YouTube analysis (`chromanator youtube`, optional extra)
-Requires `pip install "chromanator[extras]"`. Downloads, analyzes, and then deletes each
+Requires the `extras` dependencies (yt-dlp): install with `[gui,extras]` instead of
+`[gui]`. Downloads, analyzes, and then deletes each
 video automatically. Check that downloading is permitted by the platform's terms
 and your institution's rules for the material you study. Supports **queues, playlists and
 clip ranges**, so a night's worth of intake is one command (or one paste into
