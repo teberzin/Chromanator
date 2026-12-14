@@ -414,7 +414,7 @@ def test_article_figures_render():
                              "avg_C": 30 + rng.normal(0, 4),
                              "achromatic_share": abs(rng.normal(0.1, 0.05)),
                              "figure_ground_dE00": 10 + rng.normal(0, 2),
-                             "hue_hist": str(list(h))})
+                             "hue_hist": np.array2string(h)})   # as scenes.csv stores it
     df = pd.DataFrame(rows)
     res, g1, g2 = compute_group_results(df, "medium",
                                         ["avg_L", "avg_C", "achromatic_share",
@@ -579,3 +579,12 @@ def test_motif_coverage_on_a_uniform_frame():
     out = analyze_motifs_on_mask(rgb, np.ones((40, 60), np.uint8), lib)
     assert out["Self_full_percent"] > 99.0 and out["Self_roi_percent"] > 99.0
     assert out["Blue_full_percent"] < 1.0
+
+
+def test_hue_histogram_text_forms_parse_identically():
+    """scenes.csv text in numpy-array, list and numpy-2 scalar form reads back the same."""
+    from chromanator.core.temporal import _as_array
+    want = np.array([0.0, 0.25, 0.75])
+    for text in ("[0.   0.25 0.75]", "[0.0, 0.25, 0.75]",
+                 "[np.float64(0.0), np.float64(0.25), np.float64(0.75)]"):
+        np.testing.assert_allclose(_as_array(text), want)

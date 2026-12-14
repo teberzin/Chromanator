@@ -5,6 +5,19 @@ All measurement-relevant changes are listed here. A change marked
 cannot be pooled with data from this build. You must run the full analysis
 again, not just `--skip-analysis`.
 
+## Unreleased
+
+### Fixes
+
+- Hue histograms stored as text lists under numpy 2 (`[np.float64(0.1), ...]`)
+  are now read correctly. Before, such rows parsed as empty and the hue-profile
+  figure was skipped. Histograms written by Chromanator itself were not
+  affected.
+- Desktop app: the RECENT and THEME menu arrows no longer cover their labels.
+- Install instructions pointed at PyPI, where Chromanator is not published;
+  they now install from GitHub.
+- CI uses actions/checkout and actions/setup-python v7 (Node 24).
+
 ## 1.0.0 — December 2026 (first public release)
 
 1.0.0 is the first public release. Versions 2.1–2.3 below were internal

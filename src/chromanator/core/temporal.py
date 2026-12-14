@@ -36,6 +36,7 @@ through to the statistics unchanged.
 """
 from __future__ import annotations
 
+import re
 from typing import List, Dict, Optional
 
 import numpy as np
@@ -65,18 +66,22 @@ def _circular_delta(h1: float, h2: float) -> float:
     return float(min(d, 360.0 - d))
 
 
+_NP_SCALAR = re.compile(r"np\.\w+\(([^()]*)\)")   # np.float64(0.5) -> 0.5
+
+
 def _as_array(h) -> np.ndarray:
     """
     Coerce a hue histogram to a float array.
 
-    Rows resumed from scenes.csv carry hue_hist as its numpy repr string
-    (e.g. "[0.0 0.5 ...]"), so a resumed run must parse it back rather than
-    crash on a str -> float conversion.
+    Rows read back from scenes.csv carry hue_hist as text: numpy's array
+    form ("[0.0 0.5 ...]") or a list ("[0.0, 0.5, ...]"). Under numpy 2 a
+    list of numpy scalars prints as "[np.float64(0.0), ...]"; the wrapper is
+    removed before parsing, so every form reads back as the same numbers.
     """
     if h is None:
         return np.zeros(0, dtype=np.float64)
     if isinstance(h, str):
-        cleaned = h.strip().strip("[]").replace(",", " ")
+        cleaned = _NP_SCALAR.sub(r"\1", h).strip().strip("[]").replace(",", " ")
         try:
             return np.fromstring(cleaned, sep=" ", dtype=np.float64)
         except Exception:
