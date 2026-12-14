@@ -11,11 +11,11 @@ temp_yt/
 outputs/
 Video/
 
-# Model weights (large binaries — fetch via tools/get_u2net.py)
+# Model weights (fetched with `chromanator weights download`)
 models/*.pth
 models/*.onnx
 
-# Benchmark datasets (fetch via tools/validate_saliency.py --download)
+# Benchmark datasets (fetched with `chromanator validate-saliency --download`)
 data/mit1003/
 data/
 
@@ -30,3 +30,13 @@ found_stacked*.txt
 
 # GUI session state
 .chromanator_session.json
+
+# Packaging and tool caches
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Validation scratch output
+saliency_validation/

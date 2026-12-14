@@ -12,25 +12,21 @@ Guards specifically against regressions that would be silent in the CSV:
   * HUD regions leaking into the measured ROI
   * multi-frame sampling silently falling back to one frame
 
-Run:  python -m pytest tests/test_engine.py -v
-  or: python tests/test_engine.py
+Run:  pytest tests/test_engine.py -v
 """
 import os
-import sys
 import copy
-import shutil
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 import cv2
 import pandas as pd
 
-from core.config import PROFILES
-from core.engine import AnalysisEngine
-from core.video import SceneExtractor
-from core.temporal import SCENE_COLUMNS, WORK_COLUMNS
+from chromanator.core.config import PROFILES
+from chromanator.core.engine import AnalysisEngine
+from chromanator.core.video import SceneExtractor
+from chromanator.core.temporal import SCENE_COLUMNS, WORK_COLUMNS
 
 _TMP = None
 
@@ -47,7 +43,6 @@ def make_video(path, scene_colors_bgr, seconds_per_scene=3, fps=24,
     """Synthetic video: one solid-ish colour per scene, optional static HUD bar."""
     W, H = size
     wr = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
-    rng = np.random.default_rng(0)
     for bgr in scene_colors_bgr:
         for f in range(int(fps * seconds_per_scene)):
             frame = np.full((H, W, 3), 40, np.uint8)
@@ -266,7 +261,7 @@ def test_scene_quality_columns_written():
 
 def test_low_signal_flag_threshold():
     """Flagging is a pure threshold on ROI lightness — verify it directly."""
-    from core.config import PROFILES as P
+    from chromanator.core.config import PROFILES as P
     thr = P["Cinematic"].processing.low_signal_L
     assert thr > 0
     for L, expected in ((0.2, True), (thr - 0.1, True), (thr + 0.1, False),
@@ -356,27 +351,107 @@ def test_manifest_records_backend_and_config():
     assert man["processing_config"]["frames_per_scene"] == 2
     assert man["software"]["opencv"] and man["software"]["numpy"]
     assert man["random_state"] == 42
+    from chromanator._version import __version__
+    assert man["chromanator_version"] == __version__
+    assert "git_commit" in man
+    # Source colour encoding (ffprobe): an SDR test clip must not be flagged HDR.
+    import shutil
+    src = man["source"]
+    assert "hdr" in src and "possible_hdr" in src
+    if shutil.which("ffprobe"):
+        assert src["colour"]["codec_name"], src
+        assert src["hdr"] is False
+
+
+# ---------------------------------------------------------------------------
+# Measurement regressions, end to end
+# ---------------------------------------------------------------------------
+def test_min_scene_duration_keeps_fractional_seconds():
+    d = _tmpdir()
+    vid = make_video(os.path.join(d, "minsc.mp4"), THREE_SCENES, seconds_per_scene=2)
+    ex = SceneExtractor(vid, sensitivity=30, min_scene_seconds=1.5, downscale_to=240)
+    assert ex.min_scene_seconds == 1.5, ex.min_scene_seconds
+
+
+def test_v23_columns_written_and_old_guidance_removed():
+    d = _tmpdir()
+    vid = make_video(os.path.join(d, "v23.mp4"), THREE_SCENES, seconds_per_scene=4)
+    prof = _profile("Debug", resume_run=False)
+    _, df = _run(vid, os.path.join(d, "v23_out"), prof)
+    for col in ("achromatic_share", "figure_ground_dE00", "roi_surround_dE00"):
+        assert col in df.columns, f"missing {col}"
+    assert "saliency_guidance_delta" not in df.columns
+    assert df["achromatic_share"].between(0, 1).all()
+
+
+def test_grey_video_hue_is_achromatic_end_to_end():
+    """A grey video must report achromatic content, not a red hue peak."""
+    d = _tmpdir()
+    greys = [(90, 90, 90), (160, 160, 160), (60, 60, 60)]
+    vid = make_video(os.path.join(d, "greyhue.mp4"), greys, seconds_per_scene=4)
+    prof = _profile("Debug", resume_run=False)
+    _, df = _run(vid, os.path.join(d, "greyhue_out"), prof)
+    assert (df["achromatic_share"] > 0.95).all(), df["achromatic_share"].tolist()
+
+
+def test_parallel_scenes_match_sequential():
+    """The threaded scene pipeline must give the same scene table as a
+    one-worker run (only wall-clock time may differ)."""
+    d = _tmpdir()
+    vid = make_video(os.path.join(d, "par.mp4"), THREE_SCENES + [(0, 120, 220)],
+                     seconds_per_scene=3)
+    seq = _profile("Debug", resume_run=False, frames_per_scene=2, scene_workers=1)
+    _, a = _run(vid, os.path.join(d, "par_seq"), seq)
+    par = _profile("Debug", resume_run=False, frames_per_scene=2, scene_workers=4)
+    _, b = _run(vid, os.path.join(d, "par_par"), par)
+    assert list(a.columns) == list(b.columns)
+    num = a.select_dtypes("number").columns
+    assert np.allclose(a[num].to_numpy(float), b[num].to_numpy(float), equal_nan=True)
+
+
+def test_image_set_writes_one_row_per_image():
+    """A folder of images is one title: scenes.csv-compatible rows, no
+    temporal metrics, manifest type image_set."""
+    import json
+    d = _tmpdir()
+    folder = os.path.join(d, "KeyArt")
+    os.makedirs(folder, exist_ok=True)
+    for i, bgr in enumerate(THREE_SCENES):
+        img = np.full((240, 320, 3), 30, np.uint8)
+        cv2.circle(img, (160, 120), 60, bgr, -1)
+        cv2.imwrite(os.path.join(folder, f"img_{i}.png"), img)
+    prof = _profile("Stills", resume_run=False)
+    res = AnalysisEngine(prof, os.path.join(d, "stills_out")).process_path(folder)
+    assert res["type"] == "image_set" and res["images"] == 3
+    df = pd.read_csv(os.path.join(res["output_dir"], "Data", "scenes.csv"))
+    assert len(df) == 3 and list(df["scene_index"]) == [0, 1, 2]
+    assert "scenes_per_minute" not in df.columns
+    man = json.load(open(os.path.join(res["output_dir"], "Data", "manifest.json"), encoding="utf-8"))
+    assert man["type"] == "image_set" and man["content_type"] == "stills"
+
+
+def test_preview_spreads_segments_across_title():
+    d = _tmpdir()
+    colors = [(0, 0, 200), (200, 0, 0), (0, 200, 0), (200, 200, 0), (0, 200, 200), (200, 0, 200)]
+    vid = make_video(os.path.join(d, "spread.mp4"), colors, seconds_per_scene=3)
+    prof = _profile("Preview", resume_run=False, max_scenes=3, min_scene_duration=2.0,
+                    cut_sensitivity=30)
+    _, df = _run(vid, os.path.join(d, "spread_out"), prof)
+    assert len(df) <= 3
+    assert df["end_time"].max() > 0.6 * 18, "segments should reach the end of the title"
+
+
+def test_output_level_data_writes_tables_only():
+    d = _tmpdir()
+    vid = make_video(os.path.join(d, "dataonly.mp4"), THREE_SCENES, seconds_per_scene=3)
+    prof = _profile("Debug", resume_run=False, frames_per_scene=1)
+    res = AnalysisEngine(prof, os.path.join(d, "dataonly_out"), outputs="data").process_video(vid)
+    out = res["output_dir"]
+    assert os.path.isfile(os.path.join(out, "Data", "scenes.csv"))
+    aest = os.path.join(out, "Visuals_Aesthetic")
+    assert not os.path.isdir(aest) or not any(f.endswith(".png") for f in os.listdir(aest))
 
 
 # ---------------------------------------------------------------------------
 # Plain runner
 # ---------------------------------------------------------------------------
-if __name__ == "__main__":
-    import traceback
-    fns = [(n, f) for n, f in sorted(globals().items())
-           if n.startswith("test_") and callable(f)]
-    failed = 0
-    try:
-        for name, fn in fns:
-            try:
-                fn()
-                print(f"  PASS  {name}")
-            except Exception:
-                failed += 1
-                print(f"  FAIL  {name}")
-                traceback.print_exc()
-        print(f"\n{len(fns) - failed}/{len(fns)} tests passed.")
-    finally:
-        if _TMP and os.path.isdir(_TMP):
-            shutil.rmtree(_TMP, ignore_errors=True)
-    raise SystemExit(1 if failed else 0)

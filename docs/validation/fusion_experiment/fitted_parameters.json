@@ -1,0 +1,20 @@
+{
+  "centre": {
+    "csig": 0.35
+  },
+  "spectral_residual": {
+    "blur": 0.02,
+    "alpha": 0.6,
+    "csig": 0.3
+  },
+  "u2net": {
+    "blur": 0.02,
+    "alpha": 0.7,
+    "csig": 0.3
+  },
+  "unisal": {
+    "blur": 0,
+    "alpha": 0.2,
+    "csig": 0.3
+  }
+}

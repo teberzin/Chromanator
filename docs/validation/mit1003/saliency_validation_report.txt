@@ -1,0 +1,37 @@
+ATTENTION MAPS AGAINST HUMAN EYE-TRACKING
+=========================================
+Dataset: MIT1003 (Judd et al., 2009, ICCV). Images: 1003.
+Means with bootstrap 95% CIs over images.
+
+1. Fixation prediction (higher is better; chance AUC 0.50, NSS 0, CC 0;
+   human inter-observer ceiling on MIT1003 about AUC 0.92).
+
+map                                    AUC-Judd                     NSS                      CC
+unisal                     0.894 [0.891, 0.898]       2.41 [2.34, 2.47]    0.665 [0.656, 0.675]
+u2net                      0.751 [0.743, 0.759]       1.05 [1.00, 1.11]    0.292 [0.280, 0.304]
+spectral_residual          0.672 [0.664, 0.680]       0.58 [0.54, 0.62]    0.150 [0.141, 0.159]
+baseline_center_prior      0.816 [0.811, 0.821]       1.28 [1.25, 1.31]    0.412 [0.403, 0.421]
+baseline_uniform           0.500 [0.500, 0.500]       0.00 [0.00, 0.00]          nan [nan, nan]
+weightmap_Film             0.894 [0.891, 0.898]       2.41 [2.34, 2.47]    0.665 [0.656, 0.675]
+
+2. Colour recovery against gaze-weighted colour (lower |value| is better).
+
+map                            dE00 mean colour                 hue TVD        chroma bias (C*)
+unisal                        4.60 [4.41, 4.80]    0.149 [0.143, 0.155]    -0.40 [-0.58, -0.21]
+u2net                       10.45 [9.99, 10.95]    0.305 [0.293, 0.316]    -0.58 [-0.99, -0.18]
+spectral_residual            9.70 [9.33, 10.09]    0.306 [0.296, 0.317]    -1.16 [-1.53, -0.78]
+baseline_center_prior         8.71 [8.34, 9.11]    0.255 [0.247, 0.264]    -1.22 [-1.56, -0.90]
+baseline_uniform           11.55 [11.08, 12.01]    0.326 [0.316, 0.337]    -1.99 [-2.44, -1.59]
+weightmap_Film                4.60 [4.39, 4.81]    0.149 [0.144, 0.154]    -0.40 [-0.58, -0.21]
+
+3. Paired difference from the centre prior (95% CI excluding 0 = reliable):
+
+  unisal: CC +0.254 [+0.240, +0.268], dE00 -4.11 [-4.417, -3.808]
+  u2net: CC -0.119 [-0.134, -0.104], dE00 +1.74 [+1.222, +2.302]
+  spectral_residual: CC -0.262 [-0.275, -0.249], dE00 +0.99 [+0.584, +1.422]
+  weightmap_Film: CC +0.254 [+0.240, +0.268], dE00 -4.11 [-4.426, -3.801]
+
+Reading: a map is informative about CONTENT only where it beats the
+centre prior. Report scores next to both baselines. MIT1003 holds natural
+photographs viewed freely; game footage and play (rather than viewing)
+may differ, so validate on footage of your own medium when you can.

@@ -1,0 +1,9 @@
+This folder contains code from UNISAL ("Unified Image and Video Saliency
+Modeling", Droste, Jiao & Noble, ECCV 2020), https://github.com/rdroste/unisal,
+licensed under the Apache License, Version 2.0 (see LICENSE in this folder).
+
+Files: model.py, mobilenetv2.py (from unisal/models/MobileNetV2.py),
+cgru.py (from unisal/models/cgru.py), _utils.py (subset of unisal/utils.py).
+Each file states what was modified for Chromanator. The model weights are not
+redistributed; `chromanator weights download unisal` fetches the official
+weights_best.pth from the UNISAL repository.

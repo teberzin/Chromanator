@@ -1,0 +1,22 @@
+# Versions Chromanator 1.0.0 was tested with
+# (Python 3.11.9, Windows 11, NVIDIA GPU).
+# To reproduce a published analysis exactly:
+#   pip install -r requirements/tested.txt && pip install --no-deps -e .
+# torch was the CUDA 11.8 build. OpenCV was the contrib wheel; the package itself depends
+# on opencv-python-headless, which provides the same cv2 functions used here.
+numpy==1.26.4
+pandas==2.2.2
+scipy==1.10.1
+opencv-contrib-python==4.5.5.64
+scikit-learn==1.3.2
+scikit-image==0.21.0
+matplotlib==3.7.3
+seaborn==0.13.2
+Pillow==10.4.0
+psutil==7.1.3
+torch==2.7.1
+PyQt6==6.10.1
+nvidia-ml-py==13.590.44
+yt-dlp==2026.3.13
+pytest==9.2.0
+ruff==0.17.7

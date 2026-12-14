@@ -1,0 +1,83 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chromanator"
+dynamic = ["version"]
+description = "Attention-weighted colour analysis of film and video-game footage for film, game and media studies"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "Baha Tan Oral" }]
+requires-python = ">=3.10"
+keywords = [
+    "colour analysis", "film studies", "game studies", "digital humanities",
+    "saliency", "CIELAB", "CIEDE2000", "video analysis", "computational aesthetics",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "opencv-python-headless>=4.5",
+    "scikit-learn>=1.3",
+    "scikit-image>=0.21",
+    "matplotlib>=3.7",
+    "seaborn>=0.13",
+    "Pillow>=10.0",
+    "psutil>=5.9",
+    "torch>=2.0",
+]
+
+[project.optional-dependencies]
+gui = ["PyQt6>=6.5", "nvidia-ml-py>=12.0"]
+extras = ["yt-dlp>=2024.1"]
+dev = ["pytest>=7.4", "ruff>=0.5"]
+all = ["chromanator[gui,extras]"]
+
+[project.scripts]
+chromanator = "chromanator.cli:main"
+
+[project.gui-scripts]
+chromanator-gui = "chromanator.gui:main"
+
+[project.urls]
+Homepage = "https://github.com/teberzin/Chromanator"
+Documentation = "https://github.com/teberzin/Chromanator/tree/main/docs"
+Issues = "https://github.com/teberzin/Chromanator/issues"
+Changelog = "https://github.com/teberzin/Chromanator/blob/main/CHANGELOG.md"
+
+[tool.setuptools.dynamic]
+version = { attr = "chromanator._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+chromanator = ["gui/assets/*.ico", "saliency/unisal/NOTICE", "saliency/unisal/LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "weights: needs downloaded model weights (skipped when absent)",
+]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+# Vendored third-party model code is kept as close to upstream as possible.
+extend-exclude = ["src/chromanator/saliency/unisal", "src/chromanator/saliency/u2net_arch.py"]
+
+[tool.ruff.lint]
+# Pyflakes, statement and import errors, plus a few bug-prone patterns.
+select = ["F", "E4", "E7", "E9", "E722", "B006", "B023", "B904", "PIE"]
