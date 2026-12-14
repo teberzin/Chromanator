@@ -84,7 +84,7 @@ flowchart TB
 Python 3.10 or newer.
 
 ```bash
-pip install "chromanator[gui] @ git+https://github.com/teberzin/Chromanator.git@v1.0.0"
+pip install "chromanator[gui] @ git+https://github.com/teberzin/Chromanator.git@v1.0.1"
 chromanator weights download        # attention models, once: UNISAL 15 MB, U2Net 176 MB
 ```
 

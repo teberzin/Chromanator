@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use Chromanator in your research, please cite it as below."
 type: software
 title: "Chromanator: attention-weighted colour analysis of film and video-game footage"
-version: 1.0.0
+version: 1.0.1
 date-released: 2026-12-14
 license: MIT
 repository-code: "https://github.com/teberzin/Chromanator"

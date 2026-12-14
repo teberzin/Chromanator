@@ -170,7 +170,7 @@ def measurement_mismatches(df, group_col="medium", title_col="video_name"):
     cfg_cols += [c for c in (f"{CFG_PREFIX}saliency_active",
                              f"{CFG_PREFIX}chromanator_version") if c in df.columns]
     if not cfg_cols:
-        return ["No measurement configuration found (re-aggregate with Chromanator >= 2.3); "
+        return ["No measurement configuration found (re-run the analysis with Chromanator 1.0 or later); "
                 "comparability across groups cannot be verified."]
     per_title = df.groupby(title_col)[cfg_cols + ([group_col] if group_col in df.columns else [])].first()
     missing = per_title[cfg_cols].isna().all(axis=1)

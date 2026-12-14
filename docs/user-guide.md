@@ -18,7 +18,7 @@ data (see [validation.md](validation.md)).
 
 ### 2.1 Installation
 ```bash
-pip install "chromanator[gui] @ git+https://github.com/teberzin/Chromanator.git@v1.0.0"
+pip install "chromanator[gui] @ git+https://github.com/teberzin/Chromanator.git@v1.0.1"
                                     # or, from a clone:  pip install -e ".[gui]"
 chromanator weights download        # attention models: UNISAL 15 MB, U2Net 176 MB
 ```

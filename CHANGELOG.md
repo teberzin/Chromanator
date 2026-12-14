@@ -5,7 +5,12 @@ All measurement-relevant changes are listed here. A change marked
 cannot be pooled with data from this build. You must run the full analysis
 again, not just `--skip-analysis`.
 
-## Unreleased
+## 1.0.1 — December 2026
+
+Maintenance release. Numbers produced by Chromanator are identical to 1.0.0.
+The comparability check still lists the version difference when 1.0.0 and
+1.0.1 titles are pooled; it is safe to ignore for these two versions, or
+re-run the 1.0.0 titles for a clean check.
 
 ### Fixes
 
@@ -16,7 +21,8 @@ again, not just `--skip-analysis`.
 - Desktop app: the RECENT and THEME menu arrows no longer cover their labels.
 - Install instructions pointed at PyPI, where Chromanator is not published;
   they now install from GitHub.
-- CI uses actions/checkout and actions/setup-python v7 (Node 24).
+- CI uses actions/checkout and actions/setup-python v7 (Node 24), runs one
+  macOS job instead of two, and stops a job after 30 minutes.
 
 ## 1.0.0 — December 2026 (first public release)
 
